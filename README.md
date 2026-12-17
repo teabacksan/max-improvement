@@ -16,7 +16,8 @@
 
 - `windows/install.cmd`를 두 번 누르면 설치됩니다(관리자 확인 창에서 '예' 한 번).
 - 그 뒤로는 **컴퓨터를 켤 때마다**, 그리고 **1시간마다** 알아서 확인합니다. 읽기만 하고, 아무것도 고치거나 지우지 않습니다.
-- 결과는 `C:\ProgramData\PCState\최신상태_<PC이름>.txt`에 생깁니다. 맨 위에 신호등과 쉬운 말 요약이 있습니다.
+- 결과는 `C:\ProgramData\PCState\최신상태.txt`에 생깁니다. 맨 위에 신호등과 쉬운 말 요약이 있습니다.
+- **개인 정보는 가립니다.** 따로 설정하지 않아도 PC 이름은 임의의 번호로, 사용자 이름과 사용자 폴더 경로는 `<사용자>`로 바꿔 적습니다. 메모리 덤프, 꺼짐 보고서 원본, 프로그램 기록 파일은 복사하지 않고, 필요한 칸(꺼진 프로그램, 오류 코드)만 적습니다.
 
 ```
 ■ 이 PC의 상태: 노랑 — 주의할 점이 있습니다
@@ -28,6 +29,7 @@
 ```
 
 - 확인하는 것: 램(모듈별 제품·속도), 예비 메모리(페이지 파일), 그래픽 드라이버, 저장장치 건강·온도·오류, 하드웨어 오류 기록, 갑자기 꺼진 기록, 블루스크린, 메모리 부족 경고, 부팅 시간, 모든 프로그램의 꺼짐 기록과 Windows 꺼짐 보고서.
+- Windows가 이미 재고 있는 것을 먼저 씁니다: 신뢰성 모니터의 안정성 점수, 장치 관리자에서 문제가 있는 장치, Windows 보안 센터의 백신 상태. 새로 판단하지 않고 Windows의 값을 쉬운 말로 옮깁니다.
 - 지우기: `windows/uninstall.cmd`.
 - 설치 없이 한 번만: `windows/run_collect.cmd` (결과 zip이 바탕화면에 생깁니다).
 - 여러 PC 비교: `python windows/비교.py <결과 zip 폴더>` → `비교표.md`.
@@ -45,7 +47,7 @@
 
 악질적인 내용(욕설, 괴롭힘, 광고·스팸, 남의 개인정보)만 아니면 모두 받습니다.
 
-결과 파일을 올리실 때는 PC 이름이나 사용자 이름 같은 개인정보가 들어 있을 수 있으니 확인한 뒤 올려 주세요.
+결과 파일은 개인 정보를 가려서 만들지만, 올리시기 전에 한 번 더 확인해 주세요.
 
 ---
 
@@ -57,6 +59,8 @@ When a program crashes, users rarely learn why or what to do. This project aims 
 
 It is not for any one program. It is for people who just press the power button and can't do their own PC maintenance.
 
-**Now:** a read-only Windows PC state checker. `windows/install.cmd` (one admin prompt) registers a check at every startup and every hour. The result starts with a traffic light and plain-language advice, followed by an expert section.
+**Now:** a read-only Windows PC state checker. `windows/install.cmd` (one admin prompt) registers a check at every startup and every hour. The result starts with a traffic light and plain-language advice, followed by an expert section. It reads what Windows already measures first (Reliability Monitor stability index, Device Manager problem devices, Security Center antivirus state).
 
-**Feedback wanted.** Any opinion is welcome in [Issues](../../issues), unless it is abusive (insults, harassment, ads/spam, other people's personal data). Please check result files for personal information before attaching them.
+**Personal information is hidden by default.** The PC name becomes a random number, user names and user folder paths become `<사용자>` (user), and memory dumps, crash report originals and program logs are never copied — only the needed fields (crashed program, error code) are written.
+
+**Feedback wanted.** Any opinion is welcome in [Issues](../../issues), unless it is abusive (insults, harassment, ads/spam, other people's personal data). Results are anonymized, but please check them once more before attaching.

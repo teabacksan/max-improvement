@@ -46,5 +46,5 @@ foreach ($n in $names) {
 }
 Write-Host "설치했습니다. 지금 한 번 확인을 시작합니다(1~3분, 화면에는 안 보입니다)." -ForegroundColor Green
 Start-ScheduledTask -TaskName $names[0]
-Write-Host "결과는 $root 에 생깁니다(최신상태_<PC이름>.txt). 맨 위에 쉬운 말 요약이 있습니다."
+Write-Host "결과는 $root 에 생깁니다(최신상태.txt). 맨 위에 쉬운 말 요약이 있습니다. PC 이름·사용자 이름 같은 개인 정보는 가려서 적습니다."
 exit 0

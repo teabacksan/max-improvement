@@ -2,14 +2,16 @@
 # 프로그램이 말없이 꺼지지 않게, 먼저 PC(하드웨어)의 상태를 정확히 안다. 어느 특정 프로그램용이 아니다.
 # 읽기만 합니다. 이 도구가 만든 결과 파일 말고는 아무것도 고치거나 지우지 않습니다.
 # 관리자 권한 없이 돌고, 관리자·시스템 권한이면 디스크 신뢰도·부팅 시간까지 모읍니다.
-# 결과: PC상태_<PC이름>_<날짜시각>.zip (요약.txt, summary.json, 세부 csv, 꺼짐 보고서·덤프 사본)
-# 같은 폴더의 설정.json(선택): sendTo(Tailscale로 결과를 보낼 기기), stateDir(최신 상태 폴더), watch(더 지켜볼 프로그램). 설정.예시.json 참고.
+# 결과: PC상태_<날짜시각>.zip (요약.txt, summary.json, 세부 csv)
+# 개인 정보는 기본으로 가립니다: PC 이름은 익명 번호로, 사용자 이름·사용자 폴더 경로는 <사용자>로, 볼륨 이름은 빼고,
+# 메모리 덤프·꺼짐 보고서 원본·프로그램 기록 파일은 복사하지 않습니다(필요한 칸만 뽑음). 쓰는 사람이 보안을 몰라도 안전하게.
+# 같은 폴더의 설정.json(선택): sendTo(Tailscale로 결과를 보낼 기기), stateDir(최신 상태 폴더), watch(더 지켜볼 프로그램),
+#   showPersonal(true면 가리지 않음 — 관리자 전용. 설치본의 설정.json은 관리자 권한으로만 고칠 수 있음). 설정.예시.json 참고.
 param(
     [int]$Days = 90,
     [string]$OutDir = [Environment]::GetFolderPath('Desktop'),
     [string]$SendTo = '',
     [switch]$NoSend,
-    [int]$MaxDumpMB = 300,
     # Manual = 사람이 두 번 눌러 실행 / Boot = 부팅 때(예약 작업, 시스템 권한) / Quick = 1시간마다 가벼운 점검
     [ValidateSet('Manual', 'Boot', 'Quick')][string]$Mode = 'Manual',
     # 최신 상태를 두는 곳. 에이전트가 작업 전에 읽음(업무지침 4장 '시작 전 점검'). 비우면 자동.
@@ -35,7 +37,24 @@ if ($Mode -ne 'Manual') {
 New-Item -ItemType Directory -Force $OutDir | Out-Null
 # 시스템 권한(부팅 때)으로 돌면 사용자 폴더가 systemprofile 이 되므로, PC의 모든 사용자 폴더를 본다
 $userHomes = if ($env:USERPROFILE -like '*systemprofile*') { @(Get-ChildItem 'C:\Users' -Directory -ErrorAction SilentlyContinue | Where-Object { Test-Path (Join-Path $_.FullName 'AppData') } | ForEach-Object FullName) } else { @($env:USERPROFILE) }
-$name = "PC상태_${pc}_$stamp" + $(if ($Mode -eq 'Boot') { '_부팅' } else { '' })
+
+# 개인 정보 가리기 (기본 켜짐)
+$showPersonal = [bool]($cfg -and $cfg.showPersonal -eq $true)
+$hideWords = @(@($env:USERNAME, $env:COMPUTERNAME, $env:USERDOMAIN) + @(Get-ChildItem 'C:\Users' -Directory -Force -ErrorAction SilentlyContinue | ForEach-Object Name) |
+    Where-Object { $_ -and $_.Length -ge 3 -and $_ -notmatch '^(Public|Default|Default User|All Users|SYSTEM|WORKGROUP|defaultuser\d*)$' } | Sort-Object Length -Descending -Unique)
+function Hide([string]$s) {
+    if ($showPersonal -or -not $s) { return $s }
+    $s = $s -replace '(?i)([A-Z]:(\\{1,2})Users\2)[^\\/"<>|\s]+', '$1<사용자>'
+    foreach ($w in $hideWords) { $s = $s -replace [regex]::Escape($w), '<가림>' }
+    $s -replace '\b([0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}\b', '<MAC>'
+}
+if ($showPersonal) { $pcId = $pc } else {
+    # 여러 PC를 비교할 수 있게 PC마다 한 번 만든 익명 번호(이름과 관계없는 임의의 값)
+    $idFile = Join-Path $StateDir 'pc_id.txt'
+    $pcId = if (Test-Path $idFile) { (Get-Content $idFile -Raw).Trim() } else { '' }
+    if (-not $pcId) { $pcId = 'PC-' + ([guid]::NewGuid().ToString('N').Substring(0, 6)).ToUpper(); Set-Content -Path $idFile -Value $pcId -Encoding ASCII }
+}
+$name = "PC상태_${pcId}_$stamp" + $(if ($Mode -eq 'Boot') { '_부팅' } else { '' })
 $dir = Join-Path $env:TEMP $name
 New-Item -ItemType Directory -Force $dir | Out-Null
 $since = $started.AddDays(-$Days)
@@ -43,14 +62,15 @@ $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIden
 
 $lines = New-Object System.Collections.Generic.List[string]
 $signals = New-Object System.Collections.Generic.List[string]
-$Sum = [ordered]@{ pc = $pc; collectedAt = $started.ToString('s'); days = $Days; admin = $isAdmin; version = '2026-12-17' }
+$Sum = [ordered]@{ pc = $pcId; collectedAt = $started.ToString('s'); days = $Days; admin = $isAdmin; personalHidden = (-not $showPersonal); version = '2026-12-17b' }
 
-function Say([string]$s) { $lines.Add($s); Write-Host $s }
+function Say([string]$s) { $s = Hide $s; $lines.Add($s); Write-Host $s }
 $flags = New-Object System.Collections.Generic.List[object]
 # 쉬운 말 신호: level 2 = 점검 필요, 1 = 주의, 0 = 참고. plain = 누구나 알아듣는 말, action = 사용자가 할 수 있는 일, detail = 전문가용
 function Flag([int]$level, [string]$plain, [string]$action, [string]$detail) { $flags.Add([pscustomobject]@{ level = $level; plain = $plain; action = $action; detail = $detail }); $signals.Add($detail) }
-function Save-Json($obj, [string]$file) { $obj | ConvertTo-Json -Depth 6 | Out-File -Encoding utf8 (Join-Path $dir $file) }
-function Save-Csv($rows, [string]$file) { if ($rows) { $rows | Export-Csv -NoTypeInformation -Encoding UTF8 (Join-Path $dir $file) } }
+# 파일로 쓰는 모든 내용은 Hide 를 거친다 (JSON 안의 C:\\Users\\이름 도 Hide 가 알아봄)
+function Save-Json($obj, [string]$file) { Hide ($obj | ConvertTo-Json -Depth 6) | Out-File -Encoding utf8 (Join-Path $dir $file) }
+function Save-Csv($rows, [string]$file) { if ($rows) { $rows | ConvertTo-Csv -NoTypeInformation | ForEach-Object { Hide $_ } | Out-File -Encoding utf8 (Join-Path $dir $file) } }
 function Step([string]$title, [scriptblock]$body) {
     Write-Host ""
     Write-Host "== $title" -ForegroundColor Cyan
@@ -70,8 +90,8 @@ function Event-Rows($events) {
     }
 }
 
-Write-Host "PC 상태 확인 — $pc, 최근 ${Days}일. 읽기만 합니다. 1~3분 걸립니다." -ForegroundColor Green
-Say "PC 이름: $pc / 모은 시각: $($started.ToString('yyyy-MM-dd HH:mm')) / 관리자 권한: $(if ($isAdmin) {'예'} else {'아니오(디스크 신뢰도 정보는 빠짐)'})"
+Write-Host "PC 상태 확인 — 최근 ${Days}일. 읽기만 합니다. 1~3분 걸립니다." -ForegroundColor Green
+Say "PC 번호: $pcId$(if ($showPersonal) { '' } else { ' (개인 정보는 가립니다)' }) / 모은 시각: $($started.ToString('yyyy-MM-dd HH:mm')) / 관리자 권한: $(if ($isAdmin) {'예'} else {'아니오(디스크 신뢰도 정보는 빠짐)'})"
 
 Step '1. 사양' {
     $os = Get-CimInstance Win32_OperatingSystem
@@ -113,10 +133,11 @@ Step '2. 디스크' {
     }
     $dd = @(Get-CimInstance Win32_DiskDrive | Select-Object Model, Status)
     foreach ($d in $dd) { if ($d.Status -and $d.Status -ne 'OK') { Flag 2 "저장장치 '$($d.Model)'가 스스로 고장 경고를 내고 있습니다." "중요한 파일을 지금 다른 곳에 복사해 두고, 저장장치 교체를 알아보세요." "디스크 '$($d.Model)' SMART Status=$($d.Status)"; Say "  SMART 경고: $($d.Model) = $($d.Status)" } }
-    $vol = @(Get-Volume | Where-Object DriveLetter | Select-Object DriveLetter, FileSystemLabel, FileSystem, @{n='GB';e={GB $_.Size}}, @{n='FreeGB';e={GB $_.SizeRemaining}})
+    # 볼륨 이름(사용자가 붙인 이름)은 개인 정보일 수 있어 가릴 때는 뺀다
+    $vol = @(Get-Volume | Where-Object DriveLetter | Select-Object DriveLetter, @{n='Label';e={ if ($showPersonal) { $_.FileSystemLabel } else { '' } }}, FileSystem, @{n='GB';e={GB $_.Size}}, @{n='FreeGB';e={GB $_.SizeRemaining}})
     foreach ($v in $vol) {
         $pct = if ($v.GB) { [math]::Round(100 * $v.FreeGB / $v.GB) } else { 0 }
-        Say "  $($v.DriveLetter): $($v.FileSystemLabel) 여유 $($v.FreeGB)GB / $($v.GB)GB ($pct%)"
+        Say "  $($v.DriveLetter): $($v.Label) 여유 $($v.FreeGB)GB / $($v.GB)GB ($pct%)"
         if ($v.GB -gt 20 -and $pct -lt 10) { Flag 1 "$($v.DriveLetter) 드라이브 빈 공간이 $pct%뿐입니다. 공간이 모자라면 저장·내보내기 중에 실패할 수 있습니다." "필요 없는 파일을 지우거나 다른 곳으로 옮겨 주세요." "$($v.DriveLetter): 여유 $pct%" }
     }
     $rel = @()
@@ -221,29 +242,40 @@ Step '4. 프로그램 꺼짐 기록 (앱 로그, 모든 프로그램)' {
     $Sum['watchedCrashes'] = @($unique | Where-Object { $a = $_.App; @($watch | Where-Object { $a -like $_.exe }).Count } | Select-Object Time, App, AppVersion, Module, Exception, Offset, AppPath, ReportId)
 }
 
-Step '5. Windows 꺼짐 보고서·덤프 (모든 프로그램)' {
+Step '5. Windows 꺼짐 보고서 (모든 프로그램, 원본은 복사하지 않음)' {
+    # 덤프·보고서 원본에는 문서 내용 같은 개인 자료가 들 수 있다. 원본은 그 자리에 두고, Windows가 적어 둔 요약 칸(Sig)만 읽는다.
     $roots = @("$env:ProgramData\Microsoft\Windows\WER\ReportArchive", "$env:ProgramData\Microsoft\Windows\WER\ReportQueue")
     foreach ($h in $userHomes) { $roots += @("$h\AppData\Local\Microsoft\Windows\WER\ReportArchive", "$h\AppData\Local\Microsoft\Windows\WER\ReportQueue", "$h\AppData\Local\CrashDumps") }
-    $dest = Join-Path $dir 'wer'; New-Item -ItemType Directory -Force $dest | Out-Null
-    $copied = 0; $budget = $MaxDumpMB * 1MB; $found = @()
+    $reports = @(); $locked = 0
     foreach ($r in $roots) {
         if (-not (Test-Path $r)) { continue }
-        # 지켜볼 프로그램(설정.json)의 것을 먼저 복사해 덤프 용량 한도를 먼저 쓴다
-        $items = @(Get-ChildItem $r -ErrorAction SilentlyContinue | Where-Object { $_.LastWriteTime -ge $since } |
-            Sort-Object @{ e = { $n = $_.Name; if (@($watch | Where-Object { $n -like "*$($_.exe -replace '\*','')*" }).Count) { 0 } else { 1 } } }, @{ e = 'LastWriteTime'; Descending = $true })
-        foreach ($it in $items) {
-            $found += $it.FullName
-            $files = if ($it.PSIsContainer) { @(Get-ChildItem $it.FullName -File -ErrorAction SilentlyContinue) } else { @($it) }
-            $sub = Join-Path $dest $it.Name; New-Item -ItemType Directory -Force $sub | Out-Null
-            foreach ($f in $files) {
-                if ($f.Extension -match '\.(dmp|mdmp|hdmp)$') { if ($f.Length -gt $budget) { Say "    덤프가 커서 건너뜀: $($f.Name) ($([int]($f.Length/1MB))MB)"; continue }; $budget -= $f.Length }
-                try { Copy-Item $f.FullName $sub -ErrorAction Stop; $copied++ } catch { Say "    복사 못 함(권한): $($f.FullName)" }
+        foreach ($it in @(Get-ChildItem $r -ErrorAction SilentlyContinue | Where-Object { $_.LastWriteTime -ge $since })) {
+            if ($it.PSIsContainer) {
+                $sig = [ordered]@{}; $etype = ''
+                $wer = Join-Path $it.FullName 'Report.wer'
+                # ProgramData 쪽 보고서는 관리자·시스템 권한(부팅 점검)에서만 읽힌다. 일반 권한이면 개수만 센다.
+                $werLines = try { @(Get-Content -LiteralPath $wer -Encoding Unicode -ErrorAction Stop) } catch { if ($_.Exception -is [UnauthorizedAccessException] -or $_.FullyQualifiedErrorId -match 'Unauthorized') { $locked++ }; @() }
+                if ($werLines.Count) {
+                    foreach ($ln in $werLines) {
+                        if ($ln -match '^EventType=(.*)$') { $etype = $matches[1] }
+                        elseif ($ln -match '^Sig\[(\d+)\]\.Name=(.*)$') { $sig[$matches[1]] = @{ n = $matches[2] } }
+                        elseif ($ln -match '^Sig\[(\d+)\]\.Value=(.*)$' -and $sig.Contains($matches[1])) { $sig[$matches[1]].v = $matches[2] }
+                    }
+                }
+                $dumps = @(Get-ChildItem $it.FullName -File -ErrorAction SilentlyContinue | Where-Object Extension -match '\.(dmp|mdmp|hdmp)$')
+                $reports += [pscustomobject]@{ Time = $it.LastWriteTime.ToString('s'); Kind = 'WER'; EventType = $etype
+                    Signature = (($sig.Values | ForEach-Object { "$($_.n)=$($_.v)" }) -join '; '); DumpMB = [int](($dumps | Measure-Object Length -Sum).Sum / 1MB) }
+            } elseif ($it.Extension -match '\.(dmp|mdmp|hdmp)$') {
+                $reports += [pscustomobject]@{ Time = $it.LastWriteTime.ToString('s'); Kind = '덤프'; EventType = ''; Signature = "App=$($it.Name -replace '\.\d+\.dmp$', '')"; DumpMB = [int]($it.Length / 1MB) }
             }
         }
     }
-    Say "  꺼짐 보고서 $($found.Count)개, 파일 ${copied}개 복사 (덤프는 모두 합쳐 ${MaxDumpMB}MB까지)"
-    foreach ($x in $found | Select-Object -First 8) { Say "    - $x" }
-    $Sum['werReports'] = $found
+    $reports = @($reports | Sort-Object Time -Descending)
+    Save-Csv $reports 'wer_reports.csv'
+    Say "  꺼짐 보고서 $($reports.Count)개, 그중 덤프가 있는 것 $(@($reports | Where-Object DumpMB -gt 0).Count)개 (원본은 이 PC에만 있음)"
+    if ($locked) { Say "  그중 ${locked}개는 관리자 권한이 있어야 내용이 읽힙니다(컴퓨터를 켤 때 하는 점검에서 읽음). 꺼진 프로그램·예외 코드는 4단계에 있습니다." }
+    foreach ($x in $reports | Where-Object Signature | Select-Object -First 8) { Say "    - $($x.Time) $($x.Kind) $($x.EventType): $($x.Signature)" }
+    $Sum['werReports'] = @($reports | Select-Object -First 100)
 }
 
 Step '6. 지켜볼 프로그램의 설치본·기록 (설정.json)' {
@@ -257,19 +289,45 @@ Step '6. 지켜볼 프로그램의 설치본·기록 (설정.json)' {
         $exes = @($exes | Sort-Object FullName -Unique | Select-Object @{n='Program';e={$w.name}}, FullName, @{n='MB';e={[int]($_.Length/1MB)}}, @{n='Modified';e={$_.LastWriteTime.ToString('yyyy-MM-dd HH:mm')}}, @{n='Version';e={$_.VersionInfo.FileVersion}})
         foreach ($e in $exes) { Say "  $($w.name) 설치본: $($e.FullName) ($($e.MB)MB, $($e.Modified), 버전 $($e.Version))" }
         $installs += $exes
-        $dest = Join-Path $dir ("logs_" + ($w.name -replace '[^\w가-힣-]', '_')); New-Item -ItemType Directory -Force $dest | Out-Null
-        $n = 0
-        foreach ($l in @(foreach ($p in @($w.logs)) { & $expand $p })) {
-            if (-not (Test-Path $l)) { continue }
-            Get-ChildItem $l -File -ErrorAction SilentlyContinue | Where-Object { $_.Name -match '\.(log|txt)$|^crash_' -and $_.LastWriteTime -ge $since -and $_.Length -lt 50MB } | ForEach-Object { Copy-Item $_.FullName $dest -ErrorAction SilentlyContinue; $n++ }
-        }
-        $crashTxt = @(Get-ChildItem $dest -Filter 'crash_*' -ErrorAction SilentlyContinue)
-        Say "  $($w.name) 기록 ${n}개 복사 (프로그램 자체 꺼짐 기록 crash_* $($crashTxt.Count)개)"
-        $wfiles += @($crashTxt | ForEach-Object { "$($w.name)/$($_.Name)" })
+        # 프로그램 기록 파일에는 작업 내용(파일 이름, 받아쓴 글 등)이 들 수 있다. 가릴 때는 개수와 꺼짐 기록 이름만 적고, showPersonal 일 때만 복사한다.
+        $dest = Join-Path $dir ("logs_" + ($w.name -replace '[^\w가-힣-]', '_'))
+        if ($showPersonal) { New-Item -ItemType Directory -Force $dest | Out-Null }
+        $logFiles = @(foreach ($l in @(foreach ($p in @($w.logs)) { & $expand $p })) {
+            if (Test-Path $l) { Get-ChildItem $l -File -ErrorAction SilentlyContinue | Where-Object { $_.Name -match '\.(log|txt)$|^crash_' -and $_.LastWriteTime -ge $since -and $_.Length -lt 50MB } }
+        })
+        if ($showPersonal) { $logFiles | ForEach-Object { Copy-Item $_.FullName $dest -ErrorAction SilentlyContinue } }
+        $crashTxt = @($logFiles | Where-Object Name -like 'crash_*')
+        Say "  $($w.name) 기록 $($logFiles.Count)개 $(if ($showPersonal) { '복사' } else { '확인(내용은 복사하지 않음)' }), 프로그램 자체 꺼짐 기록 crash_* $($crashTxt.Count)개"
+        $wfiles += @($crashTxt | ForEach-Object { "$($w.name)/$($_.Name) ($($_.LastWriteTime.ToString('yyyy-MM-dd HH:mm')))" })
     }
     $Sum['watchedInstalls'] = $installs; $Sum['watchedCrashFiles'] = $wfiles
 }
 }  # Quick 이 아닐 때만 4~6
+
+Step '6-1. Windows가 이미 재고 있는 것 (신뢰성 모니터·장치 관리자·보안 센터)' {
+    # 새로 판단하지 않고 Windows 기본 기능의 값을 그대로 읽어 쉬운 말로 옮긴다. 모두 관리자 권한 없이 읽힘(2026-12-17 집 PC 확인).
+    $st = @(Get-CimInstance Win32_ReliabilityStabilityMetrics -ErrorAction SilentlyContinue | Sort-Object TimeGenerated -Descending | Select-Object -First 1)
+    if ($st.Count) {
+        $idx = [math]::Round($st[0].SystemStabilityIndex, 1)
+        Say "  안정성 지수(신뢰성 모니터): $idx / 10 ($($st[0].TimeGenerated.ToString('yyyy-MM-dd HH:mm')))"
+        if ($idx -lt 5) { Flag 1 "Windows가 매기는 이 PC의 안정성 점수가 낮습니다($idx/10). 최근 프로그램이나 Windows 오류가 잦았다는 뜻입니다." "시작 메뉴에서 「안정성 기록 보기」를 열면 날짜별로 무엇이 잘못됐는지 볼 수 있습니다. 수리점에 이 결과와 함께 보여 주세요." "SystemStabilityIndex=$idx" }
+        $Sum['stabilityIndex'] = $idx
+    } else { Say "  안정성 지수: 읽지 못했습니다(신뢰성 모니터가 꺼져 있을 수 있음)." }
+    $rr = @(Get-CimInstance Win32_ReliabilityRecords -ErrorAction SilentlyContinue | Where-Object { $_.TimeGenerated -ge $since -and $_.SourceName -notmatch 'WindowsUpdateClient|MsiInstaller' } | Group-Object SourceName | Sort-Object Count -Descending)
+    foreach ($g in $rr | Select-Object -First 6) { Say "    - 신뢰성 기록 $($g.Name): $($g.Count)건" }
+    $Sum['reliabilityRecords'] = @($rr | ForEach-Object { [ordered]@{ source = $_.Name; count = $_.Count } })
+    # 장치 관리자에서 느낌표가 뜨는 장치 (InstanceId에는 일련번호가 들 수 있어 이름·종류·문제 코드만). 사용자가 '사용 안 함'으로 꺼 둔 장치는 뺀다.
+    $bad = @(Get-PnpDevice -PresentOnly -ErrorAction SilentlyContinue | Where-Object { $_.Status -in 'Error', 'Degraded' -and [string]$_.Problem -ne 'CM_PROB_DISABLED' } | Select-Object Class, FriendlyName, Status, @{n='Problem';e={ [string]$_.Problem }})
+    foreach ($b in $bad) { Say "  문제 있는 장치: $($b.FriendlyName) ($($b.Class), $($b.Status), $($b.Problem))" }
+    if ($bad.Count) { Flag 1 "장치 관리자에 제대로 동작하지 않는 장치가 $($bad.Count)개 있습니다: $(($bad | Select-Object -First 3 | ForEach-Object FriendlyName) -join ', ')" "쓰지 않는 장치라면 괜찮습니다. 쓰는 장치라면 다시 꽂거나 드라이버를 다시 설치해 보세요." "PnP 오류 장치 $($bad.Count)개" }
+    if (-not $bad.Count) { Say "  문제 있는 장치: 없음" }
+    $Sum['problemDevices'] = $bad
+    # 보안 센터에 등록된 백신 (productState 의 12~15비트가 1이면 켜짐)
+    $av = @(Get-CimInstance -Namespace root/SecurityCenter2 -ClassName AntiVirusProduct -ErrorAction SilentlyContinue | Select-Object displayName, @{n='On';e={ (([int]$_.productState -shr 12) -band 0xF) -eq 1 }})
+    foreach ($a in $av) { Say "  백신: $($a.displayName) — $(if ($a.On) { '켜짐' } else { '꺼짐' })" }
+    if ($av.Count -and -not @($av | Where-Object On).Count) { Flag 1 "켜져 있는 백신이 없습니다." "Windows 보안(시작 메뉴 「Windows 보안」)을 열어 「바이러스 및 위협 방지」를 켜 주세요." "백신 모두 꺼짐" }
+    $Sum['antivirus'] = $av
+}
 
 Step '7. 지금 메모리를 많이 쓰는 프로그램' {
     $top = @(Get-Process | Sort-Object WorkingSet64 -Descending | Select-Object -First 10 Name, Id, @{n='MB';e={[int]($_.WorkingSet64/1MB)}})
@@ -282,7 +340,7 @@ $worst = ($flags | Measure-Object level -Maximum).Maximum
 $light = if ($worst -ge 2) { '빨강 — 점검이 필요합니다' } elseif ($worst -ge 1) { '노랑 — 주의할 점이 있습니다' } else { '초록 — 좋습니다' }
 $easy = New-Object System.Collections.Generic.List[string]
 $easy.Add("■ 이 PC의 상태: $light")
-$easy.Add("  (PC 이름 $pc, $($started.ToString('yyyy-MM-dd HH:mm')) 확인)")
+$easy.Add("  (PC 번호 $pcId, $($started.ToString('yyyy-MM-dd HH:mm')) 확인)")
 $easy.Add("")
 foreach ($f in ($flags | Sort-Object level -Descending)) {
     $tag = @{ 2 = '[점검 필요]'; 1 = '[주의]'; 0 = '[참고]' }[[int]$f.level]
@@ -302,12 +360,13 @@ if ($signals.Count) { foreach ($s in $signals) { $lines.Add("  - $s") } } else {
 $lines.Add(""); $lines.Add("※ 의심 신호는 단서일 뿐입니다. 프로그램이 꺼지는 결함 자체는 그 프로그램에서 고쳐야 합니다.")
 $Sum['signals'] = $signals
 $Sum['seconds'] = [int]((Get-Date) - $started).TotalSeconds
+$lines = @($lines | ForEach-Object { Hide $_ })
 $lines | Out-File -Encoding utf8 (Join-Path $dir '요약.txt')
 Save-Json $Sum 'summary.json'
 
 # 에이전트가 작업 전에 읽는 최신 상태 (Boot·Manual = 전체, Quick = 가벼운 점검)
 $head = @("[$Mode] 갱신 $($started.ToString('yyyy-MM-dd HH:mm')) — PC 상태 확인", '')
-$stateName = if ($Mode -eq 'Quick') { "최신점검_$pc" } else { "최신상태_$pc" }
+$stateName = if ($Mode -eq 'Quick') { '최신점검' } else { '최신상태' }
 ($head + $lines) | Out-File -Encoding utf8 (Join-Path $StateDir "$stateName.txt")
 Copy-Item (Join-Path $dir 'summary.json') (Join-Path $StateDir "$stateName.json") -Force
 if ($Mode -eq 'Quick') {
@@ -316,7 +375,7 @@ if ($Mode -eq 'Quick') {
     $cfree = @($Sum['volumes'] | Where-Object { $_.DriveLetter -eq 'C' } | ForEach-Object { $_.FreeGB })
     [pscustomobject]@{ Time = $started.ToString('s'); AvailableGB = $Sum['ram'].availableGB; CommitGB = $Sum['ram'].commitGB; CommitLimitGB = $Sum['ram'].commitLimitGB;
         CFreeGB = ($cfree | Select-Object -First 1); MaxDiskTempC = ($temps | Measure-Object -Maximum).Maximum; Signals = $signals.Count; SignalText = ($signals -join ' / ') } |
-        Export-Csv -Append -NoTypeInformation -Encoding UTF8 (Join-Path $StateDir "점검기록_$pc.csv")
+        Export-Csv -Append -NoTypeInformation -Encoding UTF8 (Join-Path $StateDir '점검기록.csv')
     Remove-Item -Recurse -Force $dir
     Write-Host "가벼운 점검 끝: $(Join-Path $StateDir "$stateName.txt")" -ForegroundColor Green
     exit 0
@@ -325,7 +384,7 @@ if ($Mode -eq 'Quick') {
 $zip = Join-Path $OutDir "$name.zip"
 Compress-Archive -Path (Join-Path $dir '*') -DestinationPath $zip -Force
 Remove-Item -Recurse -Force $dir
-if ($Mode -eq 'Boot') { Get-ChildItem $OutDir -Filter "PC상태_${pc}_*_부팅.zip" | Sort-Object LastWriteTime -Descending | Select-Object -Skip 30 | Remove-Item -Force }
+if ($Mode -eq 'Boot') { Get-ChildItem $OutDir -Filter "PC상태_${pcId}_*_부팅.zip" | Sort-Object LastWriteTime -Descending | Select-Object -Skip 30 | Remove-Item -Force }
 Write-Host "== 의심 신호 $($signals.Count)개" -ForegroundColor Yellow
 foreach ($s in $signals) { Write-Host "  - $s" -ForegroundColor Yellow }
 Write-Host ""
