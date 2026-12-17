@@ -5,13 +5,12 @@
 # 결과: PC상태_<날짜시각>.zip (요약.txt, summary.json, 세부 csv)
 # 개인 정보는 기본으로 가립니다: PC 이름은 익명 번호로, 사용자 이름·사용자 폴더 경로는 <사용자>로, 볼륨 이름은 빼고,
 # 메모리 덤프·꺼짐 보고서 원본·프로그램 기록 파일은 복사하지 않습니다(필요한 칸만 뽑음). 쓰는 사람이 보안을 몰라도 안전하게.
-# 같은 폴더의 설정.json(선택): sendTo(Tailscale로 결과를 보낼 기기), stateDir(최신 상태 폴더), watch(더 지켜볼 프로그램),
+# 네트워크는 쓰지 않습니다. 결과를 어디로도 보내지 않고 이 PC에만 둡니다(앞으로도 앱 업데이트 말고는 네트워크를 쓰지 않음).
+# 같은 폴더의 설정.json(선택): stateDir(최신 상태 폴더), watch(더 지켜볼 프로그램),
 #   showPersonal(true면 가리지 않음 — 관리자 전용. 설치본의 설정.json은 관리자 권한으로만 고칠 수 있음). 설정.예시.json 참고.
 param(
     [int]$Days = 90,
     [string]$OutDir = [Environment]::GetFolderPath('Desktop'),
-    [string]$SendTo = '',
-    [switch]$NoSend,
     # Manual = 사람이 두 번 눌러 실행 / Boot = 부팅 때(예약 작업, 시스템 권한) / Quick = 1시간마다 가벼운 점검
     [ValidateSet('Manual', 'Boot', 'Quick')][string]$Mode = 'Manual',
     # 최신 상태를 두는 곳. 에이전트가 작업 전에 읽음(업무지침 4장 '시작 전 점검'). 비우면 자동.
@@ -25,14 +24,13 @@ $pc = $env:COMPUTERNAME
 $cfgPath = Join-Path $PSScriptRoot '설정.json'
 $cfg = $null
 if (Test-Path $cfgPath) { try { $cfg = Get-Content $cfgPath -Raw -Encoding UTF8 | ConvertFrom-Json } catch { Write-Host "설정.json을 읽지 못했습니다: $($_.Exception.Message)" -ForegroundColor Red } }
-if ($cfg -and $cfg.sendTo -and -not $PSBoundParameters.ContainsKey('SendTo')) { $SendTo = $cfg.sendTo }
 if ($cfg -and $cfg.stateDir -and -not $StateDir) { $StateDir = $cfg.stateDir }
 $watch = @(if ($cfg -and $cfg.watch) { $cfg.watch })
 if (-not $StateDir) { $StateDir = Join-Path $env:ProgramData 'PCState' }
 New-Item -ItemType Directory -Force $StateDir | Out-Null
 if ($Mode -ne 'Manual') {
     if (-not $PSBoundParameters.ContainsKey('OutDir')) { $OutDir = Join-Path $StateDir '기록' }
-    if ($Mode -eq 'Quick') { if (-not $PSBoundParameters.ContainsKey('Days')) { $Days = 1 }; $NoSend = $true }
+    if ($Mode -eq 'Quick') { if (-not $PSBoundParameters.ContainsKey('Days')) { $Days = 1 } }
 }
 New-Item -ItemType Directory -Force $OutDir | Out-Null
 # 시스템 권한(부팅 때)으로 돌면 사용자 폴더가 systemprofile 이 되므로, PC의 모든 사용자 폴더를 본다
@@ -388,13 +386,4 @@ if ($Mode -eq 'Boot') { Get-ChildItem $OutDir -Filter "PC상태_${pcId}_*_부팅
 Write-Host "== 의심 신호 $($signals.Count)개" -ForegroundColor Yellow
 foreach ($s in $signals) { Write-Host "  - $s" -ForegroundColor Yellow }
 Write-Host ""
-Write-Host "결과: $zip ($([int]((Get-Item $zip).Length/1KB))KB)" -ForegroundColor Green
-
-if (-not $NoSend -and $SendTo -and $pc -ne $SendTo.ToUpper() -and $pc -ne $SendTo) {
-    $ts = @("$env:ProgramFiles\Tailscale\tailscale.exe", 'tailscale') | Where-Object { (Test-Path $_) -or (Get-Command $_ -ErrorAction SilentlyContinue) } | Select-Object -First 1
-    if ($ts) {
-        Write-Host "집 컴퓨터($SendTo)로 보내는 중..."
-        & $ts file cp $zip "${SendTo}:"
-        if ($LASTEXITCODE -eq 0) { Write-Host "보냈습니다." -ForegroundColor Green } else { Write-Host "보내지 못했습니다(종료 코드 $LASTEXITCODE). 바탕화면의 zip 파일을 다른 방법으로 옮겨 주세요." -ForegroundColor Red }
-    } else { Write-Host "Tailscale이 없어 보내지 않았습니다. 바탕화면의 zip 파일을 옮겨 주세요." -ForegroundColor Red }
-}
+Write-Host "결과: $zip ($([int]((Get-Item $zip).Length/1KB))KB) — 이 PC에만 있습니다. 어디로도 보내지 않았습니다." -ForegroundColor Green

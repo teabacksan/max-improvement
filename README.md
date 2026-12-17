@@ -17,6 +17,7 @@
 - `windows/install.cmd`를 두 번 누르면 설치됩니다(관리자 확인 창에서 '예' 한 번).
 - 그 뒤로는 **컴퓨터를 켤 때마다**, 그리고 **1시간마다** 알아서 확인합니다. 읽기만 하고, 아무것도 고치거나 지우지 않습니다.
 - 결과는 `C:\ProgramData\PCState\최신상태.txt`에 생깁니다. 맨 위에 신호등과 쉬운 말 요약이 있습니다.
+- **네트워크를 쓰지 않습니다.** 결과를 인터넷이나 다른 컴퓨터로 보내지 않고 이 PC에만 둡니다. 앞으로 기능이 늘어나도 앱 업데이트 말고는 네트워크를 절대 쓰지 않습니다.
 - **개인 정보는 가립니다.** 따로 설정하지 않아도 PC 이름은 임의의 번호로, 사용자 이름과 사용자 폴더 경로는 `<사용자>`로 바꿔 적습니다. 메모리 덤프, 꺼짐 보고서 원본, 프로그램 기록 파일은 복사하지 않고, 필요한 칸(꺼진 프로그램, 오류 코드)만 적습니다.
 
 ```
@@ -60,6 +61,8 @@ When a program crashes, users rarely learn why or what to do. This project aims 
 It is not for any one program. It is for people who just press the power button and can't do their own PC maintenance.
 
 **Now:** a read-only Windows PC state checker. `windows/install.cmd` (one admin prompt) registers a check at every startup and every hour. The result starts with a traffic light and plain-language advice, followed by an expert section. It reads what Windows already measures first (Reliability Monitor stability index, Device Manager problem devices, Security Center antivirus state).
+
+**No network use.** Results are never sent to the internet or another computer; they stay on this PC. However the tool grows, it will never use the network except for app updates.
 
 **Personal information is hidden by default.** The PC name becomes a random number, user names and user folder paths become `<사용자>` (user), and memory dumps, crash report originals and program logs are never copied — only the needed fields (crashed program, error code) are written.
 
