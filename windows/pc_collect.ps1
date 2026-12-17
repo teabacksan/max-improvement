@@ -140,9 +140,14 @@ Step '2. 디스크' {
     }
     $rel = @()
     if ($isAdmin) {
-        $rel = @(Get-PhysicalDisk | ForEach-Object { $d = $_; try { $c = $d | Get-StorageReliabilityCounter -ErrorAction Stop; [pscustomobject]@{ Disk = $d.FriendlyName; TemperatureC = $c.Temperature; Wear = $c.Wear; ReadErrors = $c.ReadErrorsTotal; WriteErrors = $c.WriteErrorsTotal; PowerOnHours = $c.PowerOnHours } } catch {} })
+        $rel = @(Get-PhysicalDisk | ForEach-Object { $d = $_; try { $c = $d | Get-StorageReliabilityCounter -ErrorAction Stop; [pscustomobject]@{ Disk = $d.FriendlyName; TemperatureC = $(if ($c.Temperature) { $c.Temperature } else { $null }); TemperatureMaxC = $(if ($c.TemperatureMax) { $c.TemperatureMax } else { $null }); Wear = $c.Wear; ReadErrors = $c.ReadErrorsTotal; WriteErrors = $c.WriteErrorsTotal; PowerOnHours = $c.PowerOnHours } } catch {} })
         foreach ($r in $rel) {
             $q = { param($v) if ($v -eq $null -or "$v" -eq "") { "알 수 없음" } else { $v } }; Say "  신뢰도: $($r.Disk) 온도 $(& $q $r.TemperatureC)C, 마모 $(& $q $r.Wear)%, 읽기 오류 $(& $q $r.ReadErrors), 쓰기 오류 $(& $q $r.WriteErrors), 사용 $(& $q $r.PowerOnHours)시간"
+            # 온도·마모는 Windows가 장치에서 받아 준 값(한계 온도 TemperatureMax, 마모 %)으로만 판정한다
+            if ($r.TemperatureC -and $r.TemperatureMaxC -and $r.TemperatureC -ge $r.TemperatureMaxC) { Flag 2 "저장장치 '$($r.Disk)'가 너무 뜨겁습니다($($r.TemperatureC)도, 한계 $($r.TemperatureMaxC)도). 뜨거우면 느려지거나 고장 날 수 있습니다." "컴퓨터 주변을 시원하게 하고 먼지를 털어 주세요. 계속되면 수리점에 보여 주세요." "디스크 '$($r.Disk)' 온도 $($r.TemperatureC)C ≥ 한계 $($r.TemperatureMaxC)C" }
+            elseif ($r.TemperatureC -and $r.TemperatureMaxC -and $r.TemperatureC -ge $r.TemperatureMaxC - 10) { Flag 1 "저장장치 '$($r.Disk)'가 한계 온도에 가깝습니다($($r.TemperatureC)도, 한계 $($r.TemperatureMaxC)도)." "컴퓨터 주변을 시원하게 하고 먼지를 털어 주세요." "디스크 '$($r.Disk)' 온도 $($r.TemperatureC)C, 한계 $($r.TemperatureMaxC)C" }
+            if (($r.Wear -as [int]) -ge 90) { Flag 2 "저장장치 '$($r.Disk)'가 수명을 거의 다 썼습니다(마모 $($r.Wear)%)." "중요한 파일을 지금 다른 곳에 복사해 두고, 저장장치 교체를 알아보세요." "디스크 '$($r.Disk)' Wear=$($r.Wear)%" }
+            elseif (($r.Wear -as [int]) -ge 70) { Flag 1 "저장장치 '$($r.Disk)'가 많이 닳았습니다(마모 $($r.Wear)%)." "중요한 파일은 다른 곳에도 복사해 두세요." "디스크 '$($r.Disk)' Wear=$($r.Wear)%" }
             if (($r.ReadErrors -as [int]) -gt 0 -or ($r.WriteErrors -as [int]) -gt 0) { Flag 2 "저장장치 '$($r.Disk)'에서 읽기·쓰기 오류가 났던 기록이 있습니다." "중요한 파일을 지금 다른 곳에 복사해 두고, 수리점에 이 결과를 보여 주세요." "디스크 '$($r.Disk)' 읽기 오류 $($r.ReadErrors), 쓰기 오류 $($r.WriteErrors)" }
         }
     }
@@ -188,7 +193,13 @@ Step '3. 하드웨어·시스템 기록 (시스템 로그)' {
             Say "    - 디스크 $($_.Name) = ${nm}: $($_.Count)건"
         }
     }
-    if (($counts['메모리 진단 결과'] -as [int]) -eq 0) { Say "  (Windows 메모리 진단을 돌린 기록이 없습니다. 램을 제대로 검사하려면 재부팅이 필요한 'Windows 메모리 진단'을 따로 돌려야 합니다.)" }
+    if (($counts['메모리 진단 결과'] -as [int]) -eq 0) {
+        Say "  (Windows 메모리 진단을 돌린 기록이 없습니다. 램을 제대로 검사하려면 재부팅이 필요한 'Windows 메모리 진단'을 따로 돌려야 합니다.)"
+        Flag 0 "램(메모리)을 검사한 기록이 없습니다. 프로그램이 이유 없이 꺼진다면 램을 한 번 검사해 보는 것이 좋습니다." "시작 메뉴에서 「Windows 메모리 진단」을 열고 「지금 다시 시작하여 문제 확인」을 누르세요(10~20분, 작업을 저장한 뒤에). 결과는 다음 확인 때 여기에 나옵니다." "메모리 진단 기록 없음"
+    } else {
+        $md = @($all | Where-Object { $_.ProviderName -eq 'Microsoft-Windows-MemoryDiagnostics-Results' } | Select-Object -First 1)
+        if ($md.Count -and $md[0].Id -ne 1201) { Flag 2 "Windows 메모리 진단에서 램 오류가 발견됐습니다." "수리점에 이 결과를 보여 주고 램 교체를 상의하세요." "MemoryDiagnostics-Results Id=$($md[0].Id)" }
+    }
     Save-Csv (Event-Rows ($all | Sort-Object TimeCreated -Descending)) 'system_hardware_events.csv'
     $Sum['systemEvents'] = $counts
 }
@@ -325,6 +336,33 @@ Step '6-1. Windows가 이미 재고 있는 것 (신뢰성 모니터·장치 관�
     foreach ($a in $av) { Say "  백신: $($a.displayName) — $(if ($a.On) { '켜짐' } else { '꺼짐' })" }
     if ($av.Count -and -not @($av | Where-Object On).Count) { Flag 1 "켜져 있는 백신이 없습니다." "Windows 보안(시작 메뉴 「Windows 보안」)을 열어 「바이러스 및 위협 방지」를 켜 주세요." "백신 모두 꺼짐" }
     $Sum['antivirus'] = $av
+}
+
+if ($isAdmin -and $Mode -ne 'Quick') {
+Step '6-2. Windows 시스템 파일 상태 (DISM 상태 확인·sfc 기록, 고치지 않음)' {
+    # DISM /CheckHealth: Windows가 이미 '손상됨' 표시를 해 두었는지만 본다(몇 초, 고치지 않음)
+    $img = try { Repair-WindowsImage -Online -CheckHealth -ErrorAction Stop } catch { $null }
+    if ($img) {
+        $hs = [string]$img.ImageHealthState
+        Say "  Windows 이미지 상태(DISM): $hs"
+        if ($hs -eq 'Repairable') { Flag 2 "Windows 시스템 파일 일부가 손상되어 있습니다. 프로그램이 이상하게 꺼지는 원인이 될 수 있습니다." "수리점에 「Windows 시스템 파일 복구(DISM·sfc)」를 맡기세요. 이 결과를 보여 주면 됩니다." "DISM ImageHealthState=Repairable" }
+        elseif ($hs -eq 'NonRepairable') { Flag 2 "Windows 시스템 파일이 고칠 수 없을 만큼 손상되어 있습니다." "중요한 파일을 복사해 두고, 수리점에 Windows 다시 설치를 상의하세요." "DISM ImageHealthState=NonRepairable" }
+        $Sum['imageHealth'] = $hs
+    } else { Say "  Windows 이미지 상태(DISM): 읽지 못했습니다." }
+    # sfc: 직접 돌리지 않고, 마지막으로 돌린 결과를 CBS.log 에서 읽는다
+    $cbs = "$env:windir\Logs\CBS\CBS.log"
+    $sr = @(try { Select-String -LiteralPath $cbs -Pattern '\[SR\]' -ErrorAction Stop } catch { })
+    if ($sr.Count) {
+        $lastStart = ($sr | Where-Object { $_.Line -match 'Beginning (Verify and Repair|Verify) transaction' } | Select-Object -Last 1)
+        $tail = if ($lastStart) { @($sr | Where-Object LineNumber -ge $lastStart.LineNumber) } else { $sr }
+        $when = if ($lastStart -and $lastStart.Line -match '^(\d{4}-\d{2}-\d{2} \d{2}:\d{2})') { $matches[1] } else { '알 수 없음' }
+        $bad = @($tail | Where-Object { $_.Line -match 'Cannot repair member file|Could not reproject corrupted file' }).Count
+        $fixed = @($tail | Where-Object { $_.Line -match 'Repairing corrupted file|Repaired file' }).Count
+        Say "  sfc 마지막 검사: $when, 고치지 못한 파일 $bad개, 고친 파일 $fixed개"
+        if ($bad) { Flag 2 "Windows 시스템 파일 검사(sfc)에서 고치지 못한 파일이 $bad개 있었습니다." "수리점에 「Windows 시스템 파일 복구(DISM·sfc)」를 맡기세요." "sfc Cannot repair $bad ($when)" }
+        $Sum['sfc'] = [ordered]@{ last = $when; cannotRepair = $bad; repaired = $fixed }
+    } else { Say "  sfc 검사 기록: 없음(최근에 돌린 적이 없거나 기록이 정리됨)" }
+}
 }
 
 Step '7. 지금 메모리를 많이 쓰는 프로그램' {
