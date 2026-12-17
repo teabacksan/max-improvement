@@ -1,0 +1,341 @@
+﻿# PC 상태 수집기 — 최대 개선점 프로젝트 (2026-12-17)
+# 프로그램이 말없이 꺼지지 않게, 먼저 PC(하드웨어)의 상태를 정확히 안다. 어느 특정 프로그램용이 아니다.
+# 읽기만 합니다. 이 도구가 만든 결과 파일 말고는 아무것도 고치거나 지우지 않습니다.
+# 관리자 권한 없이 돌고, 관리자·시스템 권한이면 디스크 신뢰도·부팅 시간까지 모읍니다.
+# 결과: PC상태_<PC이름>_<날짜시각>.zip (요약.txt, summary.json, 세부 csv, 꺼짐 보고서·덤프 사본)
+# 같은 폴더의 설정.json(선택): sendTo(Tailscale로 결과를 보낼 기기), stateDir(최신 상태 폴더), watch(더 지켜볼 프로그램). 설정.예시.json 참고.
+param(
+    [int]$Days = 90,
+    [string]$OutDir = [Environment]::GetFolderPath('Desktop'),
+    [string]$SendTo = '',
+    [switch]$NoSend,
+    [int]$MaxDumpMB = 300,
+    # Manual = 사람이 두 번 눌러 실행 / Boot = 부팅 때(예약 작업, 시스템 권한) / Quick = 1시간마다 가벼운 점검
+    [ValidateSet('Manual', 'Boot', 'Quick')][string]$Mode = 'Manual',
+    # 최신 상태를 두는 곳. 에이전트가 작업 전에 읽음(업무지침 4장 '시작 전 점검'). 비우면 자동.
+    [string]$StateDir = ''
+)
+$ErrorActionPreference = 'Continue'
+$ProgressPreference = 'SilentlyContinue'
+$started = Get-Date
+$stamp = $started.ToString('yyyyMMdd_HHmm')
+$pc = $env:COMPUTERNAME
+$cfgPath = Join-Path $PSScriptRoot '설정.json'
+$cfg = $null
+if (Test-Path $cfgPath) { try { $cfg = Get-Content $cfgPath -Raw -Encoding UTF8 | ConvertFrom-Json } catch { Write-Host "설정.json을 읽지 못했습니다: $($_.Exception.Message)" -ForegroundColor Red } }
+if ($cfg -and $cfg.sendTo -and -not $PSBoundParameters.ContainsKey('SendTo')) { $SendTo = $cfg.sendTo }
+if ($cfg -and $cfg.stateDir -and -not $StateDir) { $StateDir = $cfg.stateDir }
+$watch = @(if ($cfg -and $cfg.watch) { $cfg.watch })
+if (-not $StateDir) { $StateDir = Join-Path $env:ProgramData 'PCState' }
+New-Item -ItemType Directory -Force $StateDir | Out-Null
+if ($Mode -ne 'Manual') {
+    if (-not $PSBoundParameters.ContainsKey('OutDir')) { $OutDir = Join-Path $StateDir '기록' }
+    if ($Mode -eq 'Quick') { if (-not $PSBoundParameters.ContainsKey('Days')) { $Days = 1 }; $NoSend = $true }
+}
+New-Item -ItemType Directory -Force $OutDir | Out-Null
+# 시스템 권한(부팅 때)으로 돌면 사용자 폴더가 systemprofile 이 되므로, PC의 모든 사용자 폴더를 본다
+$userHomes = if ($env:USERPROFILE -like '*systemprofile*') { @(Get-ChildItem 'C:\Users' -Directory -ErrorAction SilentlyContinue | Where-Object { Test-Path (Join-Path $_.FullName 'AppData') } | ForEach-Object FullName) } else { @($env:USERPROFILE) }
+$name = "PC상태_${pc}_$stamp" + $(if ($Mode -eq 'Boot') { '_부팅' } else { '' })
+$dir = Join-Path $env:TEMP $name
+New-Item -ItemType Directory -Force $dir | Out-Null
+$since = $started.AddDays(-$Days)
+$isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+
+$lines = New-Object System.Collections.Generic.List[string]
+$signals = New-Object System.Collections.Generic.List[string]
+$Sum = [ordered]@{ pc = $pc; collectedAt = $started.ToString('s'); days = $Days; admin = $isAdmin; version = '2026-12-17' }
+
+function Say([string]$s) { $lines.Add($s); Write-Host $s }
+$flags = New-Object System.Collections.Generic.List[object]
+# 쉬운 말 신호: level 2 = 점검 필요, 1 = 주의, 0 = 참고. plain = 누구나 알아듣는 말, action = 사용자가 할 수 있는 일, detail = 전문가용
+function Flag([int]$level, [string]$plain, [string]$action, [string]$detail) { $flags.Add([pscustomobject]@{ level = $level; plain = $plain; action = $action; detail = $detail }); $signals.Add($detail) }
+function Save-Json($obj, [string]$file) { $obj | ConvertTo-Json -Depth 6 | Out-File -Encoding utf8 (Join-Path $dir $file) }
+function Save-Csv($rows, [string]$file) { if ($rows) { $rows | Export-Csv -NoTypeInformation -Encoding UTF8 (Join-Path $dir $file) } }
+function Step([string]$title, [scriptblock]$body) {
+    Write-Host ""
+    Write-Host "== $title" -ForegroundColor Cyan
+    $lines.Add(""); $lines.Add("== $title")
+    try { & $body } catch { Say "  (이 항목은 모으지 못했습니다: $($_.Exception.Message))" }
+}
+function GB($bytes) { if ($bytes -eq $null) { return $null }; [math]::Round([double]$bytes / 1GB, 1) }
+function Get-Events([string]$log, [hashtable]$filter) {
+    $f = @{ LogName = $log; StartTime = $since } + $filter
+    try { @(Get-WinEvent -FilterHashtable $f -ErrorAction Stop) } catch { @() }
+}
+function Event-Rows($events) {
+    $events | ForEach-Object {
+        $msg = ($_.Message -replace '\s+', ' ')
+        if ($msg.Length -gt 600) { $msg = $msg.Substring(0, 600) }
+        [pscustomobject]@{ Time = $_.TimeCreated.ToString('s'); Log = $_.LogName; Provider = $_.ProviderName; Id = $_.Id; Level = $_.LevelDisplayName; Message = $msg }
+    }
+}
+
+Write-Host "PC 상태 확인 — $pc, 최근 ${Days}일. 읽기만 합니다. 1~3분 걸립니다." -ForegroundColor Green
+Say "PC 이름: $pc / 모은 시각: $($started.ToString('yyyy-MM-dd HH:mm')) / 관리자 권한: $(if ($isAdmin) {'예'} else {'아니오(디스크 신뢰도 정보는 빠짐)'})"
+
+Step '1. 사양' {
+    $os = Get-CimInstance Win32_OperatingSystem
+    $cs = Get-CimInstance Win32_ComputerSystem
+    $cpu = @(Get-CimInstance Win32_Processor)
+    $board = Get-CimInstance Win32_BaseBoard
+    $bios = Get-CimInstance Win32_BIOS
+    $ram = @(Get-CimInstance Win32_PhysicalMemory | Select-Object BankLabel, DeviceLocator, @{n='GB';e={GB $_.Capacity}}, Speed, ConfiguredClockSpeed, Manufacturer, PartNumber)
+    $gpu = @(Get-CimInstance Win32_VideoController | Select-Object Name, DriverVersion, @{n='DriverDate';e={ if ($_.DriverDate) { ([datetime]$_.DriverDate).ToString('yyyy-MM-dd') } }}, CurrentHorizontalResolution, CurrentVerticalResolution, Status)
+    $pf = @(Get-CimInstance Win32_PageFileUsage | Select-Object Name, AllocatedBaseSize, CurrentUsage, PeakUsage)
+    $totalGB = GB $cs.TotalPhysicalMemory
+    $freeGB = [math]::Round($os.FreePhysicalMemory / 1MB, 1)
+    $uptime = (Get-Date) - $os.LastBootUpTime
+    Say "  Windows: $($os.Caption) $($os.Version) (빌드 $($os.BuildNumber)), 켜진 지 $([int]$uptime.TotalHours)시간"
+    Say "  CPU: $(($cpu | ForEach-Object { $_.Name.Trim() }) -join ', ') ($($cpu[0].NumberOfCores)코어/$($cpu[0].NumberOfLogicalProcessors)스레드)"
+    Say "  메인보드: $($board.Manufacturer) $($board.Product) / BIOS $($bios.SMBIOSBIOSVersion) ($(if ($bios.ReleaseDate) { ([datetime]$bios.ReleaseDate).ToString('yyyy-MM-dd') }))"
+    Say "  램: 전체 ${totalGB}GB, 지금 사용 가능 ${freeGB}GB, 모듈 $($ram.Count)개"
+    foreach ($m in $ram) { Say "    - $($m.DeviceLocator): $($m.GB)GB, 정격 $($m.Speed)MHz / 실제 $($m.ConfiguredClockSpeed)MHz, $($m.Manufacturer) $(($m.PartNumber -as [string]).Trim())" }
+    $speeds = @($ram | ForEach-Object { $_.ConfiguredClockSpeed } | Sort-Object -Unique)
+    $parts = @($ram | ForEach-Object { ($_.PartNumber -as [string]).Trim() } | Sort-Object -Unique)
+    if ($ram.Count -gt 1 -and ($speeds.Count -gt 1 -or $parts.Count -gt 1)) { Flag 1 "서로 다른 램이 섞여 꽂혀 있습니다. 가끔 프로그램이 꺼지는 원인이 될 수 있습니다." "자주 꺼진다면 수리점에 이 결과를 보여 주고 램을 같은 제품으로 맞춰 달라고 하세요." "램 모듈의 제품·속도가 서로 다름" }
+    foreach ($g in $gpu) { Say "  그래픽: $($g.Name), 드라이버 $($g.DriverVersion) ($($g.DriverDate)), 상태 $($g.Status)" }
+    foreach ($p in $pf) { Say "  페이지 파일: $($p.Name) 할당 $($p.AllocatedBaseSize)MB, 지금 $($p.CurrentUsage)MB, 최고 $($p.PeakUsage)MB" }
+    if (-not $pf) { Say "  페이지 파일: 없음"; Flag 1 "메모리가 모자랄 때 쓰는 예비 공간(페이지 파일)이 꺼져 있습니다. 큰 작업 중에 프로그램이 바로 꺼질 수 있습니다." "큰 작업 전에는 다른 프로그램을 닫아 주세요. 수리점에 페이지 파일을 켜 달라고 하세요." "페이지 파일 없음" }
+    $mem = Get-CimInstance Win32_PerfFormattedData_PerfOS_Memory
+    Say "  커밋(약속된 메모리): $(GB $mem.CommittedBytes)GB / 한도 $(GB $mem.CommitLimit)GB"
+    $Sum['os'] = [ordered]@{ caption = $os.Caption; version = $os.Version; build = $os.BuildNumber; uptimeHours = [int]$uptime.TotalHours }
+    $Sum['cpu'] = ($cpu | ForEach-Object { $_.Name.Trim() }) -join ', '
+    $Sum['board'] = "$($board.Manufacturer) $($board.Product)"; $Sum['bios'] = $bios.SMBIOSBIOSVersion
+    $Sum['ram'] = [ordered]@{ totalGB = $totalGB; availableGB = $freeGB; modules = $ram; commitGB = (GB $mem.CommittedBytes); commitLimitGB = (GB $mem.CommitLimit) }
+    $Sum['gpu'] = $gpu; $Sum['pagefile'] = $pf
+}
+
+Step '2. 디스크' {
+    $pd = @(Get-PhysicalDisk | Select-Object DeviceId, FriendlyName, MediaType, BusType, @{n='GB';e={GB $_.Size}}, HealthStatus, OperationalStatus)
+    foreach ($d in $pd) {
+        Say "  $($d.FriendlyName) ($($d.MediaType), $($d.BusType), $($d.GB)GB): 건강 $($d.HealthStatus), 상태 $($d.OperationalStatus)"
+        if ($d.HealthStatus -ne 'Healthy') { Flag 2 "저장장치 '$($d.FriendlyName)'의 건강 상태가 좋지 않습니다." "중요한 파일을 지금 다른 곳에 복사해 두고, 수리점에 이 결과를 보여 주세요." "디스크 '$($d.FriendlyName)' HealthStatus=$($d.HealthStatus)" }
+    }
+    $dd = @(Get-CimInstance Win32_DiskDrive | Select-Object Model, Status)
+    foreach ($d in $dd) { if ($d.Status -and $d.Status -ne 'OK') { Flag 2 "저장장치 '$($d.Model)'가 스스로 고장 경고를 내고 있습니다." "중요한 파일을 지금 다른 곳에 복사해 두고, 저장장치 교체를 알아보세요." "디스크 '$($d.Model)' SMART Status=$($d.Status)"; Say "  SMART 경고: $($d.Model) = $($d.Status)" } }
+    $vol = @(Get-Volume | Where-Object DriveLetter | Select-Object DriveLetter, FileSystemLabel, FileSystem, @{n='GB';e={GB $_.Size}}, @{n='FreeGB';e={GB $_.SizeRemaining}})
+    foreach ($v in $vol) {
+        $pct = if ($v.GB) { [math]::Round(100 * $v.FreeGB / $v.GB) } else { 0 }
+        Say "  $($v.DriveLetter): $($v.FileSystemLabel) 여유 $($v.FreeGB)GB / $($v.GB)GB ($pct%)"
+        if ($v.GB -gt 20 -and $pct -lt 10) { Flag 1 "$($v.DriveLetter) 드라이브 빈 공간이 $pct%뿐입니다. 공간이 모자라면 저장·내보내기 중에 실패할 수 있습니다." "필요 없는 파일을 지우거나 다른 곳으로 옮겨 주세요." "$($v.DriveLetter): 여유 $pct%" }
+    }
+    $rel = @()
+    if ($isAdmin) {
+        $rel = @(Get-PhysicalDisk | ForEach-Object { $d = $_; try { $c = $d | Get-StorageReliabilityCounter -ErrorAction Stop; [pscustomobject]@{ Disk = $d.FriendlyName; TemperatureC = $c.Temperature; Wear = $c.Wear; ReadErrors = $c.ReadErrorsTotal; WriteErrors = $c.WriteErrorsTotal; PowerOnHours = $c.PowerOnHours } } catch {} })
+        foreach ($r in $rel) {
+            $q = { param($v) if ($v -eq $null -or "$v" -eq "") { "알 수 없음" } else { $v } }; Say "  신뢰도: $($r.Disk) 온도 $(& $q $r.TemperatureC)C, 마모 $(& $q $r.Wear)%, 읽기 오류 $(& $q $r.ReadErrors), 쓰기 오류 $(& $q $r.WriteErrors), 사용 $(& $q $r.PowerOnHours)시간"
+            if (($r.ReadErrors -as [int]) -gt 0 -or ($r.WriteErrors -as [int]) -gt 0) { Flag 2 "저장장치 '$($r.Disk)'에서 읽기·쓰기 오류가 났던 기록이 있습니다." "중요한 파일을 지금 다른 곳에 복사해 두고, 수리점에 이 결과를 보여 주세요." "디스크 '$($r.Disk)' 읽기 오류 $($r.ReadErrors), 쓰기 오류 $($r.WriteErrors)" }
+        }
+    }
+    $Sum['disks'] = $pd; $Sum['volumes'] = $vol; $Sum['diskReliability'] = $rel
+}
+
+# 시스템 기록: 하드웨어 쪽 신호
+$systemChecks = @(
+    # 이름, 로그, 필터, 단계, 쉬운 말, 할 일
+    @('하드웨어 오류(WHEA)', 'System', @{ ProviderName = 'Microsoft-Windows-WHEA-Logger' }, 2, 'PC 부품(CPU·램·메인보드)이 오류를 냈던 기록이 있습니다. 프로그램이 이유 없이 꺼지는 흔한 원인입니다.', '수리점에 이 결과를 보여 주고 부품 점검을 받으세요.'),
+    @('비정상 전원 꺼짐(Kernel-Power 41)', 'System', @{ ProviderName = 'Microsoft-Windows-Kernel-Power'; Id = 41 }, 1, '컴퓨터가 정상적으로 꺼지지 않고 갑자기 꺼진 적이 있습니다(정전·멈춤·전원 문제).', '전원 버튼을 길게 눌러 끈 적이 없다면 전원 장치나 과열을 점검받으세요.'),
+    @('블루스크린(BugCheck)', 'System', @{ ProviderName = 'Microsoft-Windows-WER-SystemErrorReporting'; Id = 1001 }, 2, '파란 화면(블루스크린)으로 멈춘 적이 있습니다.', '수리점에 이 결과를 보여 주세요. 드라이버나 부품 문제일 수 있습니다.'),
+    @('메모리 부족 경고', 'System', @{ ProviderName = 'Microsoft-Windows-Resource-Exhaustion-Detector'; Id = 2004 }, 1, 'Windows가 메모리가 모자라다고 경고한 적이 있습니다. 큰 작업 중에 프로그램이 꺼질 수 있습니다.', '큰 작업 전에는 다른 프로그램을 닫아 주세요. 자주 그러면 램 추가를 고려하세요.'),
+    @('디스크 오류', 'System', @{ ProviderName = 'disk'; Id = 7, 11, 51, 153 }, 1, '저장장치를 읽거나 쓰다가 문제가 생긴 기록이 있습니다(외장 디스크를 그냥 뽑아도 생깁니다).', '외장 디스크는 「안전하게 제거」 후 뽑으세요. 내장 디스크라면 중요한 파일을 복사해 두세요.'),
+    @('저장장치 컨트롤러 시간 초과', 'System', @{ ProviderName = 'stornvme', 'storahci'; Id = 129 }, 1, '저장장치가 응답하지 않아 기다린 기록이 있습니다. 잠깐씩 멈추는 원인일 수 있습니다.', '계속되면 수리점에 이 결과를 보여 주세요.'),
+    @('그래픽 드라이버 멈춤 후 복구(TDR)', 'System', @{ ProviderName = 'Display'; Id = 4101 }, 1, '그래픽 카드가 잠깐 멈췄다가 다시 살아난 기록이 있습니다. 영상·게임 프로그램이 꺼질 수 있습니다.', '그래픽 드라이버를 최신으로 업데이트하세요. 계속되면 그래픽 카드 점검을 받으세요.'),
+    @('메모리 진단 결과', 'System', @{ ProviderName = 'Microsoft-Windows-MemoryDiagnostics-Results' }, -1, $null, $null)
+)
+Step '3. 하드웨어·시스템 기록 (시스템 로그)' {
+    $all = @(); $counts = [ordered]@{}
+    foreach ($c in $systemChecks) {
+        $ev = Get-Events $c[1] $c[2]
+        $counts[$c[0]] = $ev.Count
+        $last = if ($ev.Count) { $ev[0].TimeCreated.ToString('yyyy-MM-dd HH:mm') } else { '-' }
+        Say ("  {0}: {1}건 (마지막 {2})" -f $c[0], $ev.Count, $last)
+        $lvl = $c[3]; $extra = ''
+        if ($c[0] -eq '디스크 오류' -and $ev.Count) {
+            # 지금 연결된 디스크의 오류만 '주의'. 뽑혀 있는 외장 디스크 것뿐이면 '참고'
+            $connected = @(Get-PhysicalDisk | ForEach-Object { [string]$_.DeviceId })
+            $onConnected = @($ev | Where-Object { $_.Message -match 'Harddisk(\d+)' -and $connected -contains $matches[1] })
+            if (-not $onConnected.Count) { $lvl = 0; $extra = ' 지금은 연결되어 있지 않은 디스크의 기록입니다.' }
+        }
+        if ($ev.Count -and $lvl -ge 0) { Flag $lvl "$($c[4])$extra (최근 ${Days}일 $($ev.Count)번, 마지막 $last)" $c[5] "$($c[0]) $($ev.Count)건, 마지막 $last" }
+        if ($c[0] -eq '메모리 진단 결과') { foreach ($e in $ev | Select-Object -First 3) { Say "    - $($e.TimeCreated.ToString('yyyy-MM-dd')): $(($e.Message -replace '\s+',' '))" } }
+        $all += $ev
+    }
+    # 디스크 오류가 어느 디스크인지: 메시지의 HarddiskN 을 실제 디스크 이름으로
+    $diskEv = @($all | Where-Object { $_.ProviderName -eq 'disk' })
+    if ($diskEv.Count) {
+        $pdMap = @{}; Get-PhysicalDisk | ForEach-Object { $pdMap[[string]$_.DeviceId] = "$($_.FriendlyName) ($($_.BusType))" }
+        $diskEv | ForEach-Object { if ($_.Message -match 'Harddisk(\d+)') { $matches[1] } else { '?' } } | Group-Object | ForEach-Object {
+            $nm = if ($pdMap.ContainsKey($_.Name)) { $pdMap[$_.Name] } else { '지금 연결 안 됨(외장·뽑힌 디스크일 수 있음)' }
+            Say "    - 디스크 $($_.Name) = ${nm}: $($_.Count)건"
+        }
+    }
+    if (($counts['메모리 진단 결과'] -as [int]) -eq 0) { Say "  (Windows 메모리 진단을 돌린 기록이 없습니다. 램을 제대로 검사하려면 재부팅이 필요한 'Windows 메모리 진단'을 따로 돌려야 합니다.)" }
+    Save-Csv (Event-Rows ($all | Sort-Object TimeCreated -Descending)) 'system_hardware_events.csv'
+    $Sum['systemEvents'] = $counts
+}
+
+Step '3-1. 부팅 시간' {
+    # 부팅이 느려지는 것 자체가 상태 신호. Windows 부팅 성능 기록(관리자·시스템 권한으로 읽힘)
+    $bt = @(try { Get-WinEvent -FilterHashtable @{ LogName = 'Microsoft-Windows-Diagnostics-Performance/Operational'; Id = 100 } -MaxEvents 20 -ErrorAction Stop } catch { })
+    $rows = @(foreach ($e in $bt) {
+        $x = [xml]$e.ToXml(); $d = @{}
+        foreach ($n in $x.Event.EventData.Data) { $d[$n.Name] = $n.'#text' }
+        [pscustomobject]@{ Time = $e.TimeCreated.ToString('s'); BootSec = [math]::Round([double]$d['BootTime'] / 1000, 1); MainPathSec = [math]::Round([double]$d['MainPathBootTime'] / 1000, 1); PostBootSec = [math]::Round([double]$d['BootPostBootTime'] / 1000, 1) }
+    })
+    if ($rows.Count) {
+        $avg = [math]::Round(($rows | Measure-Object BootSec -Average).Average, 1)
+        Say "  최근 부팅: $($rows[0].BootSec)초 (로그인 화면까지 $($rows[0].MainPathSec)초 + 그 뒤 $($rows[0].PostBootSec)초) — $($rows[0].Time)"
+        Say "  최근 $($rows.Count)번 평균 ${avg}초"
+        if ($rows.Count -ge 3 -and $rows[0].BootSec -gt 1.5 * $avg) { Flag 1 "이번에 컴퓨터가 켜지는 데 평소보다 오래 걸렸습니다($($rows[0].BootSec)초, 평소 ${avg}초)." "계속 느리면 시작 프로그램이 너무 많거나 저장장치 문제일 수 있습니다. 수리점에 이 결과를 보여 주세요." "부팅 $($rows[0].BootSec)s, 평균 ${avg}s" }
+        Save-Csv $rows 'boot_times.csv'
+    } else { Say "  부팅 시간 기록을 읽지 못했습니다(관리자·시스템 권한이 있어야 읽힘)." }
+    $Sum['bootTimes'] = $rows
+}
+
+if ($Mode -ne 'Quick') {
+Step '4. 프로그램 꺼짐 기록 (앱 로그, 모든 프로그램)' {
+    $crash = Get-Events 'Application' @{ ProviderName = 'Application Error'; Id = 1000 }
+    $hang = Get-Events 'Application' @{ ProviderName = 'Application Hang'; Id = 1002 }
+    $rows = foreach ($e in $crash) {
+        $p = $e.Properties
+        [pscustomobject]@{ Time = $e.TimeCreated.ToString('s'); App = $p[0].Value; AppVersion = $p[1].Value; Module = $p[3].Value; ModuleVersion = $p[4].Value; Exception = ([string]$p[6].Value); Offset = ([string]$p[7].Value); ProcessId = $p[8].Value; AppPath = $p[10].Value; ReportId = $p[12].Value }
+    }
+    $rows = @($rows)
+    Save-Csv $rows 'app_crashes.csv'
+    Save-Csv (Event-Rows $hang) 'app_hangs.csv'
+    # 같은 프로세스가 두 번 보고되는 경우(0xc0000005 다음 0xc000041d)는 한 번으로 센다
+    $unique = @($rows | Group-Object { "$($_.App)|$($_.ProcessId)" } | ForEach-Object { $_.Group[0] })
+    $byApp = @($unique | Group-Object App | Sort-Object Count -Descending)
+    Say "  꺼짐 $($unique.Count)번 (프로그램 $($byApp.Count)개), 응답 없음 $($hang.Count)번 — 최근 ${Days}일"
+    foreach ($g in $byApp | Select-Object -First 12) {
+        $mods = ($g.Group | Group-Object Module | Sort-Object Count -Descending | Select-Object -First 3 | ForEach-Object { "$($_.Name) $($_.Count)" }) -join ', '
+        $codes = ($g.Group | Group-Object Exception | ForEach-Object { $_.Name }) -join ', '
+        Say "    - $($g.Name): $($g.Count)번 (모듈: $mods / 예외: $codes, 마지막 $($g.Group[0].Time))"
+    }
+    if ($byApp.Count -ge 3) { Flag 0 "최근 ${Days}일 동안 프로그램 $($byApp.Count)개가 갑자기 꺼진 적이 있습니다." "한두 번은 흔한 일입니다. 여러 프로그램이 자주 꺼지면 PC 자체 문제일 수 있으니 수리점에 이 결과를 보여 주세요." "꺼진 프로그램 $($byApp.Count)개, 꺼짐 $($unique.Count)번" }
+    $sysMods = @($unique | Where-Object { $_.Module -match '^(ntdll|KERNELBASE|ucrtbase|msvcrt)\.dll$' -and $_.Exception -match 'c0000005' })
+    $sysApps = @($sysMods | Group-Object App)
+    if ($sysApps.Count -ge 3) { Flag 1 "서로 다른 프로그램 $($sysApps.Count)개가 비슷한 방식(메모리 오류)으로 꺼졌습니다. 램 이상일 수 있습니다." "Windows 메모리 진단(시작 메뉴에서 「Windows 메모리 진단」)을 한 번 돌리거나, 수리점에 램 검사를 맡기세요." "c0000005 in ntdll/KERNELBASE/ucrtbase: 프로그램 $($sysApps.Count)개" }
+    $Sum['appCrashes'] = [ordered]@{ total = $unique.Count; apps = @($byApp | ForEach-Object { [ordered]@{ app = $_.Name; count = $_.Count } }); hangs = $hang.Count }
+    $Sum['crashList'] = @($unique | Select-Object -First 100 Time, App, AppVersion, Module, Exception, Offset, AppPath, ReportId)
+    $Sum['watchedCrashes'] = @($unique | Where-Object { $a = $_.App; @($watch | Where-Object { $a -like $_.exe }).Count } | Select-Object Time, App, AppVersion, Module, Exception, Offset, AppPath, ReportId)
+}
+
+Step '5. Windows 꺼짐 보고서·덤프 (모든 프로그램)' {
+    $roots = @("$env:ProgramData\Microsoft\Windows\WER\ReportArchive", "$env:ProgramData\Microsoft\Windows\WER\ReportQueue")
+    foreach ($h in $userHomes) { $roots += @("$h\AppData\Local\Microsoft\Windows\WER\ReportArchive", "$h\AppData\Local\Microsoft\Windows\WER\ReportQueue", "$h\AppData\Local\CrashDumps") }
+    $dest = Join-Path $dir 'wer'; New-Item -ItemType Directory -Force $dest | Out-Null
+    $copied = 0; $budget = $MaxDumpMB * 1MB; $found = @()
+    foreach ($r in $roots) {
+        if (-not (Test-Path $r)) { continue }
+        # 지켜볼 프로그램(설정.json)의 것을 먼저 복사해 덤프 용량 한도를 먼저 쓴다
+        $items = @(Get-ChildItem $r -ErrorAction SilentlyContinue | Where-Object { $_.LastWriteTime -ge $since } |
+            Sort-Object @{ e = { $n = $_.Name; if (@($watch | Where-Object { $n -like "*$($_.exe -replace '\*','')*" }).Count) { 0 } else { 1 } } }, @{ e = 'LastWriteTime'; Descending = $true })
+        foreach ($it in $items) {
+            $found += $it.FullName
+            $files = if ($it.PSIsContainer) { @(Get-ChildItem $it.FullName -File -ErrorAction SilentlyContinue) } else { @($it) }
+            $sub = Join-Path $dest $it.Name; New-Item -ItemType Directory -Force $sub | Out-Null
+            foreach ($f in $files) {
+                if ($f.Extension -match '\.(dmp|mdmp|hdmp)$') { if ($f.Length -gt $budget) { Say "    덤프가 커서 건너뜀: $($f.Name) ($([int]($f.Length/1MB))MB)"; continue }; $budget -= $f.Length }
+                try { Copy-Item $f.FullName $sub -ErrorAction Stop; $copied++ } catch { Say "    복사 못 함(권한): $($f.FullName)" }
+            }
+        }
+    }
+    Say "  꺼짐 보고서 $($found.Count)개, 파일 ${copied}개 복사 (덤프는 모두 합쳐 ${MaxDumpMB}MB까지)"
+    foreach ($x in $found | Select-Object -First 8) { Say "    - $x" }
+    $Sum['werReports'] = $found
+}
+
+Step '6. 지켜볼 프로그램의 설치본·기록 (설정.json)' {
+    # 설정.json 의 watch 목록: { name, exe(이름 패턴), places(설치 위치), logs(기록 폴더) }. {home} = 각 사용자 폴더, %ENV% 확장.
+    if (-not $watch.Count) { Say "  (설정.json에 지켜볼 프로그램이 없습니다. 설정.예시.json을 보고 적으면 그 프로그램의 설치본·기록도 모읍니다.)" }
+    $installs = @(); $wfiles = @()
+    foreach ($w in $watch) {
+        $expand = { param($p) $o = @(); foreach ($h in $userHomes) { $o += [Environment]::ExpandEnvironmentVariables(($p -replace '\{home\}', $h)) }; $o | Sort-Object -Unique }
+        $places = @(foreach ($p in @($w.places)) { & $expand $p })
+        $exes = foreach ($p in $places) { if (Test-Path $p) { Get-ChildItem $p -Recurse -Depth 3 -Filter $w.exe -File -ErrorAction SilentlyContinue } }
+        $exes = @($exes | Sort-Object FullName -Unique | Select-Object @{n='Program';e={$w.name}}, FullName, @{n='MB';e={[int]($_.Length/1MB)}}, @{n='Modified';e={$_.LastWriteTime.ToString('yyyy-MM-dd HH:mm')}}, @{n='Version';e={$_.VersionInfo.FileVersion}})
+        foreach ($e in $exes) { Say "  $($w.name) 설치본: $($e.FullName) ($($e.MB)MB, $($e.Modified), 버전 $($e.Version))" }
+        $installs += $exes
+        $dest = Join-Path $dir ("logs_" + ($w.name -replace '[^\w가-힣-]', '_')); New-Item -ItemType Directory -Force $dest | Out-Null
+        $n = 0
+        foreach ($l in @(foreach ($p in @($w.logs)) { & $expand $p })) {
+            if (-not (Test-Path $l)) { continue }
+            Get-ChildItem $l -File -ErrorAction SilentlyContinue | Where-Object { $_.Name -match '\.(log|txt)$|^crash_' -and $_.LastWriteTime -ge $since -and $_.Length -lt 50MB } | ForEach-Object { Copy-Item $_.FullName $dest -ErrorAction SilentlyContinue; $n++ }
+        }
+        $crashTxt = @(Get-ChildItem $dest -Filter 'crash_*' -ErrorAction SilentlyContinue)
+        Say "  $($w.name) 기록 ${n}개 복사 (프로그램 자체 꺼짐 기록 crash_* $($crashTxt.Count)개)"
+        $wfiles += @($crashTxt | ForEach-Object { "$($w.name)/$($_.Name)" })
+    }
+    $Sum['watchedInstalls'] = $installs; $Sum['watchedCrashFiles'] = $wfiles
+}
+}  # Quick 이 아닐 때만 4~6
+
+Step '7. 지금 메모리를 많이 쓰는 프로그램' {
+    $top = @(Get-Process | Sort-Object WorkingSet64 -Descending | Select-Object -First 10 Name, Id, @{n='MB';e={[int]($_.WorkingSet64/1MB)}})
+    foreach ($t in $top) { Say "  $($t.Name) ($($t.Id)): $($t.MB)MB" }
+    $Sum['topProcesses'] = $top
+}
+
+Write-Host ""
+$worst = ($flags | Measure-Object level -Maximum).Maximum
+$light = if ($worst -ge 2) { '빨강 — 점검이 필요합니다' } elseif ($worst -ge 1) { '노랑 — 주의할 점이 있습니다' } else { '초록 — 좋습니다' }
+$easy = New-Object System.Collections.Generic.List[string]
+$easy.Add("■ 이 PC의 상태: $light")
+$easy.Add("  (PC 이름 $pc, $($started.ToString('yyyy-MM-dd HH:mm')) 확인)")
+$easy.Add("")
+foreach ($f in ($flags | Sort-Object level -Descending)) {
+    $tag = @{ 2 = '[점검 필요]'; 1 = '[주의]'; 0 = '[참고]' }[[int]$f.level]
+    $easy.Add("$tag $($f.plain)")
+    if ($f.action) { $easy.Add("    → $($f.action)") }
+}
+if (-not $flags.Count) { $easy.Add("특별히 걱정할 기록이 없습니다.") }
+$easy.Add("")
+$easy.Add("이 파일을 수리점이나 잘 아는 분께 보여 주면 아래 '전문가용' 자료로 원인을 더 빨리 찾을 수 있습니다.")
+$easy.Add("")
+$easy.Add("────────── 전문가용 ──────────")
+$lines.InsertRange(0, $easy)
+$Sum['light'] = $light; $Sum['flags'] = $flags
+$lines.Add("")
+$lines.Add("== 의심 신호 ($($signals.Count)개)")
+if ($signals.Count) { foreach ($s in $signals) { $lines.Add("  - $s") } } else { $lines.Add("  (없음)") }
+$lines.Add(""); $lines.Add("※ 의심 신호는 단서일 뿐입니다. 프로그램이 꺼지는 결함 자체는 그 프로그램에서 고쳐야 합니다.")
+$Sum['signals'] = $signals
+$Sum['seconds'] = [int]((Get-Date) - $started).TotalSeconds
+$lines | Out-File -Encoding utf8 (Join-Path $dir '요약.txt')
+Save-Json $Sum 'summary.json'
+
+# 에이전트가 작업 전에 읽는 최신 상태 (Boot·Manual = 전체, Quick = 가벼운 점검)
+$head = @("[$Mode] 갱신 $($started.ToString('yyyy-MM-dd HH:mm')) — PC 상태 확인", '')
+$stateName = if ($Mode -eq 'Quick') { "최신점검_$pc" } else { "최신상태_$pc" }
+($head + $lines) | Out-File -Encoding utf8 (Join-Path $StateDir "$stateName.txt")
+Copy-Item (Join-Path $dir 'summary.json') (Join-Path $StateDir "$stateName.json") -Force
+if ($Mode -eq 'Quick') {
+    # 1시간마다 한 줄: 추세(메모리가 줄어드는지, 디스크 온도가 오르는지)를 보려고
+    $temps = @($Sum['diskReliability'] | ForEach-Object { $_.TemperatureC } | Where-Object { $_ -gt 0 })
+    $cfree = @($Sum['volumes'] | Where-Object { $_.DriveLetter -eq 'C' } | ForEach-Object { $_.FreeGB })
+    [pscustomobject]@{ Time = $started.ToString('s'); AvailableGB = $Sum['ram'].availableGB; CommitGB = $Sum['ram'].commitGB; CommitLimitGB = $Sum['ram'].commitLimitGB;
+        CFreeGB = ($cfree | Select-Object -First 1); MaxDiskTempC = ($temps | Measure-Object -Maximum).Maximum; Signals = $signals.Count; SignalText = ($signals -join ' / ') } |
+        Export-Csv -Append -NoTypeInformation -Encoding UTF8 (Join-Path $StateDir "점검기록_$pc.csv")
+    Remove-Item -Recurse -Force $dir
+    Write-Host "가벼운 점검 끝: $(Join-Path $StateDir "$stateName.txt")" -ForegroundColor Green
+    exit 0
+}
+
+$zip = Join-Path $OutDir "$name.zip"
+Compress-Archive -Path (Join-Path $dir '*') -DestinationPath $zip -Force
+Remove-Item -Recurse -Force $dir
+if ($Mode -eq 'Boot') { Get-ChildItem $OutDir -Filter "PC상태_${pc}_*_부팅.zip" | Sort-Object LastWriteTime -Descending | Select-Object -Skip 30 | Remove-Item -Force }
+Write-Host "== 의심 신호 $($signals.Count)개" -ForegroundColor Yellow
+foreach ($s in $signals) { Write-Host "  - $s" -ForegroundColor Yellow }
+Write-Host ""
+Write-Host "결과: $zip ($([int]((Get-Item $zip).Length/1KB))KB)" -ForegroundColor Green
+
+if (-not $NoSend -and $SendTo -and $pc -ne $SendTo.ToUpper() -and $pc -ne $SendTo) {
+    $ts = @("$env:ProgramFiles\Tailscale\tailscale.exe", 'tailscale') | Where-Object { (Test-Path $_) -or (Get-Command $_ -ErrorAction SilentlyContinue) } | Select-Object -First 1
+    if ($ts) {
+        Write-Host "집 컴퓨터($SendTo)로 보내는 중..."
+        & $ts file cp $zip "${SendTo}:"
+        if ($LASTEXITCODE -eq 0) { Write-Host "보냈습니다." -ForegroundColor Green } else { Write-Host "보내지 못했습니다(종료 코드 $LASTEXITCODE). 바탕화면의 zip 파일을 다른 방법으로 옮겨 주세요." -ForegroundColor Red }
+    } else { Write-Host "Tailscale이 없어 보내지 않았습니다. 바탕화면의 zip 파일을 옮겨 주세요." -ForegroundColor Red }
+}
