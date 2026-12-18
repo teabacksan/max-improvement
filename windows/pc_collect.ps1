@@ -11,8 +11,10 @@
 param(
     [int]$Days = 90,
     [string]$OutDir = [Environment]::GetFolderPath('Desktop'),
-    # Manual = 사람이 두 번 눌러 실행 / Boot = 부팅 때(예약 작업, 시스템 권한) / Quick = 1시간마다 가벼운 점검
-    [ValidateSet('Manual', 'Boot', 'Quick')][string]$Mode = 'Manual',
+    # Manual = 사람이 두 번 눌러 실행 / Boot = 켤 때(예약 작업, 시스템 권한, 전체 점검 + 지난 사용 시간 메모리 평균)
+    # Shutdown = 끌 때(종료·다시 시작·절전 시작) / Wake = 절전에서 깰 때 — 둘 다 메모리만 몇 초 안에 남김
+    # Quick = 사람이 원할 때 하는 가벼운 점검(예약하지 않음: 정해진 간격으로 돌리면 PC가 무거워짐 — 마스터 2026-12-17)
+    [ValidateSet('Manual', 'Boot', 'Quick', 'Shutdown', 'Wake')][string]$Mode = 'Manual',
     # 최신 상태를 두는 곳. 에이전트가 작업 전에 읽음(업무지침 4장 '시작 전 점검'). 비우면 자동.
     [string]$StateDir = ''
 )
@@ -52,6 +54,70 @@ if ($showPersonal) { $pcId = $pc } else {
     $pcId = if (Test-Path $idFile) { (Get-Content $idFile -Raw).Trim() } else { '' }
     if (-not $pcId) { $pcId = 'PC-' + ([guid]::NewGuid().ToString('N').Substring(0, 6)).ToUpper(); Set-Content -Path $idFile -Value $pcId -Encoding ASCII }
 }
+# 메모리 기록: 켤 때·끌 때·깰 때마다 한 줄. 값은 비트(가장 작은 단위 — 마스터 2026-12-17).
+# '다른 프로그램'이 얼마나 쓰는지 알아야 실제 여유가 나오므로 프로그램별 개인 메모리도 남긴다.
+$memLog = Join-Path $StateDir '메모리기록.csv'
+function Show-Bits($b) {
+    if ($b -eq $null) { return '알 수 없음' }
+    $mb = [double]$b / 8388608
+    $u = if ([math]::Abs($mb) -ge 1024) { '{0:N2}GB' -f ($mb / 1024) } else { '{0:N0}MB' -f $mb }
+    '{0:N0}비트 ({1})' -f [int64]$b, $u
+}
+function Save-MemSnap([string]$kind) {
+    $os = Get-CimInstance Win32_OperatingSystem
+    $pm = Get-CimInstance Win32_PerfFormattedData_PerfOS_Memory
+    $procs = @(Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.Id -ne 0 -and $_.Id -ne $PID })
+    $byName = @($procs | Group-Object ProcessName | ForEach-Object { [pscustomobject]@{ n = $_.Name; b = [int64](($_.Group | Measure-Object PrivateMemorySize64 -Sum).Sum) * 8 } } | Sort-Object b -Descending)
+    # 사용 시간(세션) = 켜거나 절전에서 깬 때부터 끌 때(종료·다시 시작·절전)까지.
+    # 켤 때·깰 때는 새 세션을 시작하고, 끌 때·직접 실행은 지금 세션에 붙는다.
+    $now = (Get-Date).ToString('s')
+    $last = if (Test-Path $memLog) { @(Import-Csv $memLog -Encoding UTF8) | Select-Object -Last 1 } else { $null }
+    $session = if ($kind -in '켤 때', '깰 때' -or -not $last) { $now } else { $last.Session }
+    $row = [pscustomobject]@{
+        Time = $now; Kind = $kind; Session = $session
+        TotalBits = [int64]$os.TotalVisibleMemorySize * 1024 * 8
+        AvailableBits = [int64]$pm.AvailableBytes * 8
+        CommittedBits = [int64]$pm.CommittedBytes * 8
+        CommitLimitBits = [int64]$pm.CommitLimit * 8
+        ProgramsBits = [int64](($byName | Measure-Object b -Sum).Sum)
+        Top10 = (($byName | Select-Object -First 10 | ForEach-Object { "$($_.n)=$($_.b)" }) -join ';')
+    }
+    $row | ConvertTo-Csv -NoTypeInformation | Select-Object -Skip $(if (Test-Path $memLog) { 1 } else { 0 }) | ForEach-Object { Hide $_ } | Out-File -Append -Encoding utf8 $memLog
+    # 너무 길어지지 않게 최근 3000줄만
+    $all = @(Get-Content $memLog -Encoding UTF8); if ($all.Count -gt 3001) { @($all[0]) + @($all | Select-Object -Last 3000) | Out-File -Encoding utf8 $memLog }
+}
+# 바로 전 사용 시간(지금 세션 바로 앞 세션)에 잰 값들의 평균을 쉬운 말 줄로 돌려준다
+function Get-MemAverage {
+    $rows = @(if (Test-Path $memLog) { Import-Csv $memLog -Encoding UTF8 })
+    if (-not $rows) { return $null }
+    $cur = $rows[-1].Session
+    $prev = @($rows | Where-Object { $_.Session -lt $cur } | Group-Object Session | Sort-Object Name | Select-Object -Last 1)
+    if (-not $prev) { return $null }
+    $g = @($prev[0].Group)
+    $avg = { param($col) [int64](($g | ForEach-Object { [double]$_.$col } | Measure-Object -Average).Average) }
+    $kinds = ($g | Group-Object Kind | ForEach-Object { "$($_.Name) $($_.Count)번" }) -join ', '
+    $m = [ordered]@{ session = $prev[0].Name; until = $g[-1].Time; samples = $g.Count; kinds = $kinds; totalBits = & $avg 'TotalBits'; availableBits = & $avg 'AvailableBits'; committedBits = & $avg 'CommittedBits'; programsBits = & $avg 'ProgramsBits' }
+    $text = @(
+        "== 지난 사용 시간의 메모리 평균 ($($m.session.Replace('T',' ')) ~ $($m.until.Replace('T',' ')), $($g.Count)번 잰 값: $kinds)"
+        "  전체: $(Show-Bits $m.totalBits)"
+        "  쓸 수 있던 메모리(OS 기준): $(Show-Bits $m.availableBits)"
+        "  프로그램들이 쓰던 개인 메모리 합: $(Show-Bits $m.programsBits)"
+        "  약속된 메모리(커밋): $(Show-Bits $m.committedBits)"
+    )
+    if (-not ($g | Where-Object { $_.Kind -eq '끌 때' })) { $text += "  (끌 때 값이 없습니다 — 지난번 끌 때 기록이 남지 않았습니다. 전원을 갑자기 끄면 이렇게 됩니다.)" }
+    [pscustomobject]@{ data = $m; text = $text }
+}
+if ($Mode -in 'Shutdown', 'Wake') {
+    # 끌 때는 시간이 몇 초뿐이라 메모리만 남기고 바로 끝낸다
+    Save-MemSnap $(if ($Mode -eq 'Shutdown') { '끌 때' } else { '깰 때' })
+    if ($Mode -eq 'Wake') {
+        # 깰 때는 전체 점검 없이 지난 사용 시간 평균만 따로 적는다(가벼움)
+        $a = Get-MemAverage
+        if ($a) { (@("[깰 때] 갱신 $((Get-Date).ToString('yyyy-MM-dd HH:mm'))", '') + $a.text) | ForEach-Object { Hide $_ } | Out-File -Encoding utf8 (Join-Path $StateDir '메모리평균.txt') }
+    }
+    exit 0
+}
+
 $name = "PC상태_${pcId}_$stamp" + $(if ($Mode -eq 'Boot') { '_부팅' } else { '' })
 $dir = Join-Path $env:TEMP $name
 New-Item -ItemType Directory -Force $dir | Out-Null
@@ -60,10 +126,22 @@ $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIden
 
 $lines = New-Object System.Collections.Generic.List[string]
 $signals = New-Object System.Collections.Generic.List[string]
-$Sum = [ordered]@{ pc = $pcId; collectedAt = $started.ToString('s'); days = $Days; admin = $isAdmin; personalHidden = (-not $showPersonal); version = '2026-12-17b' }
+$Sum = [ordered]@{ pc = $pcId; collectedAt = $started.ToString('s'); days = $Days; admin = $isAdmin; personalHidden = (-not $showPersonal); version = '2026-12-18' }
 
 function Say([string]$s) { $s = Hide $s; $lines.Add($s); Write-Host $s }
 $flags = New-Object System.Collections.Generic.List[object]
+
+# 켤 때: 지금 값을 남기고, 지난 사용 시간(바로 전 켬~끔 사이)에 잰 값들의 평균을 쉬운 말로 적는다
+if ($Mode -in 'Boot', 'Manual') {
+    Save-MemSnap $(if ($Mode -eq 'Boot') { '켤 때' } else { '직접 실행' })
+    $a = Get-MemAverage
+    if ($a) {
+        $Sum['memorySession'] = $a.data
+        foreach ($t in $a.text) { Say $t }
+        Say ''
+        $a.text | ForEach-Object { Hide $_ } | Out-File -Encoding utf8 (Join-Path $StateDir '메모리평균.txt')
+    }
+}
 # 쉬운 말 신호: level 2 = 점검 필요, 1 = 주의, 0 = 참고. plain = 누구나 알아듣는 말, action = 사용자가 할 수 있는 일, detail = 전문가용
 function Flag([int]$level, [string]$plain, [string]$action, [string]$detail) { $flags.Add([pscustomobject]@{ level = $level; plain = $plain; action = $action; detail = $detail }); $signals.Add($detail) }
 # 파일로 쓰는 모든 내용은 Hide 를 거친다 (JSON 안의 C:\\Users\\이름 도 Hide 가 알아봄)
@@ -406,7 +484,7 @@ $stateName = if ($Mode -eq 'Quick') { '최신점검' } else { '최신상태' }
 ($head + $lines) | Out-File -Encoding utf8 (Join-Path $StateDir "$stateName.txt")
 Copy-Item (Join-Path $dir 'summary.json') (Join-Path $StateDir "$stateName.json") -Force
 if ($Mode -eq 'Quick') {
-    # 1시간마다 한 줄: 추세(메모리가 줄어드는지, 디스크 온도가 오르는지)를 보려고
+    # 원할 때 한 줄: 추세(메모리가 줄어드는지, 디스크 온도가 오르는지)를 보려고
     $temps = @($Sum['diskReliability'] | ForEach-Object { $_.TemperatureC } | Where-Object { $_ -gt 0 })
     $cfree = @($Sum['volumes'] | Where-Object { $_.DriveLetter -eq 'C' } | ForEach-Object { $_.FreeGB })
     [pscustomobject]@{ Time = $started.ToString('s'); AvailableGB = $Sum['ram'].availableGB; CommitGB = $Sum['ram'].commitGB; CommitLimitGB = $Sum['ram'].commitLimitGB;

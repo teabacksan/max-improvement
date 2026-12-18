@@ -15,7 +15,7 @@
 ## 지금 있는 것: PC 상태 확인 (Windows)
 
 - `windows/install.cmd`를 두 번 누르면 설치됩니다(관리자 확인 창에서 '예' 한 번).
-- 그 뒤로는 **컴퓨터를 켤 때마다**, 그리고 **1시간마다** 알아서 확인합니다. 읽기만 하고, 아무것도 고치거나 지우지 않습니다.
+- 그 뒤로는 **컴퓨터를 켤 때마다** 전체를 확인하고, **끌 때(종료·다시 시작·절전 시작)와 절전에서 깰 때**는 메모리만 몇 초 안에 기록합니다. 켤 때 지난 사용 시간 동안 잰 메모리의 평균(전체, 쓸 수 있던 양, 프로그램들이 쓰던 양)을 함께 보여 줍니다. 1시간마다처럼 정해진 간격으로는 돌지 않습니다(그러면 PC가 무거워집니다). 읽기만 하고, 아무것도 고치거나 지우지 않습니다.
 - 결과는 `C:\ProgramData\PCState\최신상태.txt`에 생깁니다. 맨 위에 신호등과 쉬운 말 요약이 있습니다.
 - **네트워크를 쓰지 않습니다.** 결과를 인터넷이나 다른 컴퓨터로 보내지 않고 이 PC에만 둡니다. 앞으로 기능이 늘어나도 앱 업데이트 말고는 네트워크를 절대 쓰지 않습니다.
 - **개인 정보는 가립니다.** 따로 설정하지 않아도 PC 이름은 임의의 번호로, 사용자 이름과 사용자 폴더 경로는 `<사용자>`로 바꿔 적습니다. 메모리 덤프, 꺼짐 보고서 원본, 프로그램 기록 파일은 복사하지 않고, 필요한 칸(꺼진 프로그램, 오류 코드)만 적습니다.
@@ -60,7 +60,7 @@ When a program crashes, users rarely learn why or what to do. This project aims 
 
 It is not for any one program. It is for people who just press the power button and can't do their own PC maintenance.
 
-**Now:** a read-only Windows PC state checker. `windows/install.cmd` (one admin prompt) registers a check at every startup and every hour. The result starts with a traffic light and plain-language advice, followed by an expert section. It reads what Windows already measures first (Reliability Monitor stability index, Device Manager problem devices, Security Center antivirus state).
+**Now:** a read-only Windows PC state checker. `windows/install.cmd` (one admin prompt) registers a full check at every startup and a few-second memory record at shutdown, restart, sleep and wake (no fixed-interval runs, which would slow the PC down). At startup it shows the memory averages from the previous session (total, available, used by programs). The result starts with a traffic light and plain-language advice, followed by an expert section. It reads what Windows already measures first (Reliability Monitor stability index, Device Manager problem devices, Security Center antivirus state).
 
 **No network use.** Results are never sent to the internet or another computer; they stay on this PC. However the tool grows, it will never use the network except for app updates.
 
