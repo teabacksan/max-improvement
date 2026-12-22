@@ -13,8 +13,10 @@ param(
     [string]$OutDir = [Environment]::GetFolderPath('Desktop'),
     # Manual = 사람이 두 번 눌러 실행 / Boot = 켤 때(예약 작업, 시스템 권한, 전체 점검 + 지난 사용 시간 메모리 평균)
     # Shutdown = 끌 때(종료·다시 시작·절전 시작) / Wake = 절전에서 깰 때 — 둘 다 메모리만 몇 초 안에 남김
+    # BeforeSuspend = 절전전환.ps1이 절전 명령 직전에 호출함(이벤트 지연 판정을 건너뜀)
     # Quick = 사람이 원할 때 하는 가벼운 점검(예약하지 않음: 정해진 간격으로 돌리면 PC가 무거워짐 — 마스터 2026-12-17)
     [ValidateSet('Manual', 'Boot', 'Quick', 'Shutdown', 'Wake')][string]$Mode = 'Manual',
+    [switch]$BeforeSuspend,
     # 최신 상태를 두는 곳. 에이전트가 작업 전에 읽음(업무지침 4장 '시작 전 점검'). 비우면 자동.
     [string]$StateDir = ''
 )
@@ -63,11 +65,23 @@ function Show-Bits($b) {
     $u = if ([math]::Abs($mb) -ge 1024) { '{0:N2}GB' -f ($mb / 1024) } else { '{0:N0}MB' -f $mb }
     '{0:N0}비트 ({1})' -f [int64]$b, $u
 }
-function Save-MemSnap([string]$kind) {
-    $os = Get-CimInstance Win32_OperatingSystem
-    $pm = Get-CimInstance Win32_PerfFormattedData_PerfOS_Memory
-    $procs = @(Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.Id -ne 0 -and $_.Id -ne $PID })
-    $byName = @($procs | Group-Object ProcessName | ForEach-Object { [pscustomobject]@{ n = $_.Name; b = [int64](($_.Group | Measure-Object PrivateMemorySize64 -Sum).Sum) * 8 } } | Sort-Object b -Descending)
+function Save-MemSnap([string]$kind, [switch]$WithoutValues) {
+    $os = $null; $pm = $null; $byName = @()
+    if (-not $WithoutValues) {
+        $queryErrors = if ($Mode -in 'Shutdown', 'Wake') { 'Stop' } else { 'SilentlyContinue' }
+        $os = Get-CimInstance Win32_OperatingSystem -ErrorAction $queryErrors
+        $pm = Get-CimInstance Win32_PerfFormattedData_PerfOS_Memory -ErrorAction $queryErrors
+        if ((-not $os -or -not $pm) -and $Mode -in 'Shutdown', 'Wake') { throw 'Windows 메모리 값을 읽지 못했습니다.' }
+        $procs = @(Get-Process -ErrorAction $queryErrors | Where-Object { $_.Id -ne 0 -and $_.Id -ne $PID })
+        $byName = @($procs | Group-Object ProcessName | ForEach-Object { [pscustomobject]@{ n = $_.Name; b = [int64](($_.Group | Measure-Object PrivateMemorySize64 -Sum).Sum) * 8 } } | Sort-Object b -Descending)
+    }
+    # 절전 시작 직후 중단됐다가 깨어나 이어 실행될 수 있으므로, 값 기록 직전에 다시 확인한다.
+    if ($Mode -eq 'Shutdown' -and $kind -eq '끌 때' -and -not $BeforeSuspend) {
+        if ((Test-ShutdownTaskRanAfterResume) -eq $true) {
+            $kind = '끄기 전 값 없음(깨어난 뒤 실행)'
+            $WithoutValues = $true
+        }
+    }
     # 사용 시간(세션) = 켜거나 절전에서 깬 때부터 끌 때(종료·다시 시작·절전)까지.
     # 켤 때·깰 때는 새 세션을 시작하고, 끌 때·직접 실행은 지금 세션에 붙는다.
     $now = (Get-Date).ToString('s')
@@ -75,16 +89,58 @@ function Save-MemSnap([string]$kind) {
     $session = if ($kind -in '켤 때', '깰 때' -or -not $last) { $now } else { $last.Session }
     $row = [pscustomobject]@{
         Time = $now; Kind = $kind; Session = $session
-        TotalBits = [int64]$os.TotalVisibleMemorySize * 1024 * 8
-        AvailableBits = [int64]$pm.AvailableBytes * 8
-        CommittedBits = [int64]$pm.CommittedBytes * 8
-        CommitLimitBits = [int64]$pm.CommitLimit * 8
-        ProgramsBits = [int64](($byName | Measure-Object b -Sum).Sum)
-        Top10 = (($byName | Select-Object -First 10 | ForEach-Object { "$($_.n)=$($_.b)" }) -join ';')
+        TotalBits = if ($WithoutValues) { '' } else { [int64]$os.TotalVisibleMemorySize * 1024 * 8 }
+        AvailableBits = if ($WithoutValues) { '' } else { [int64]$pm.AvailableBytes * 8 }
+        CommittedBits = if ($WithoutValues) { '' } else { [int64]$pm.CommittedBytes * 8 }
+        CommitLimitBits = if ($WithoutValues) { '' } else { [int64]$pm.CommitLimit * 8 }
+        ProgramsBits = if ($WithoutValues) { '' } else { [int64](($byName | Measure-Object b -Sum).Sum) }
+        Top10 = if ($WithoutValues) { '' } else { (($byName | Select-Object -First 10 | ForEach-Object { "$($_.n)=$($_.b)" }) -join ';') }
     }
-    $row | ConvertTo-Csv -NoTypeInformation | Select-Object -Skip $(if (Test-Path $memLog) { 1 } else { 0 }) | ForEach-Object { Hide $_ } | Out-File -Append -Encoding utf8 $memLog
+    $row | ConvertTo-Csv -NoTypeInformation | Select-Object -Skip $(if (Test-Path $memLog) { 1 } else { 0 }) | ForEach-Object { Hide $_ } | Out-File -Append -Encoding utf8 -ErrorAction Stop $memLog
     # 너무 길어지지 않게 최근 3000줄만
     $all = @(Get-Content $memLog -Encoding UTF8); if ($all.Count -gt 3001) { @($all[0]) + @($all | Select-Object -Last 3000) | Out-File -Encoding utf8 $memLog }
+}
+
+function Test-RecentShutdownSnapshot {
+    if (-not (Test-Path $memLog)) { return $false }
+    try {
+        $last = @(Import-Csv $memLog -Encoding UTF8 | Select-Object -Last 1)
+        if (-not $last -or $last[0].Kind -ne '끌 때') { return $false }
+        $time = [datetime]::Parse($last[0].Time)
+        $age = (Get-Date) - $time
+        return ($age.TotalSeconds -ge 0 -and $age.TotalSeconds -le 90)
+    } catch { return $false }
+}
+
+function Test-ShutdownTaskRanAfterResume {
+    try {
+        $now = Get-Date
+        $off = @(Get-WinEvent -FilterHashtable @{ LogName = 'System'; Id = 1074, 42 } -MaxEvents 20 -ErrorAction Stop |
+            Where-Object { ($_.ProviderName -eq 'User32' -and $_.Id -eq 1074) -or ($_.ProviderName -eq 'Microsoft-Windows-Kernel-Power' -and $_.Id -eq 42) } |
+            Sort-Object TimeCreated -Descending | Select-Object -First 1)
+        if (-not $off) { return $null }
+        $trigger = $off[0]
+        $age = $now - $trigger.TimeCreated
+        if ($age.TotalMinutes -gt 2) { return $true }
+        $resume = @(Get-WinEvent -FilterHashtable @{ LogName = 'System'; ProviderName = 'Microsoft-Windows-Power-Troubleshooter'; Id = 1 } -MaxEvents 10 -ErrorAction Stop |
+            Where-Object { $_.TimeCreated -gt $trigger.TimeCreated } |
+            Select-Object -First 1)
+        if ($resume) { return $true }
+        if ($trigger.ProviderName -eq 'User32') {
+            $boot = @(Get-WinEvent -FilterHashtable @{ LogName = 'System'; ProviderName = 'Microsoft-Windows-Kernel-General'; Id = 12 } -MaxEvents 10 -ErrorAction Stop |
+                Where-Object { $_.TimeCreated -gt $trigger.TimeCreated } |
+                Select-Object -First 1)
+            if ($boot) { return $true }
+        }
+    } catch { throw "시스템 종료·절전 이벤트를 읽지 못했습니다: $($_.Exception.Message)" }
+    return $false
+}
+
+function Write-MemRecordFailure([string]$message) {
+    $path = Join-Path $StateDir '메모리기록오류.txt'
+    $line = Hide "$(Get-Date -Format s) 메모리 기록 실패: $message"
+    try { Add-Content -LiteralPath $path -Value $line -Encoding UTF8 -ErrorAction Stop }
+    catch { Write-Error "메모리 기록 실패 로그도 저장하지 못했습니다: $($_.Exception.Message)" }
 }
 # 바로 전 사용 시간(지금 세션 바로 앞 세션)에 잰 값들의 평균을 쉬운 말 줄로 돌려준다
 function Get-MemAverage {
@@ -109,7 +165,26 @@ function Get-MemAverage {
 }
 if ($Mode -in 'Shutdown', 'Wake') {
     # 끌 때는 시간이 몇 초뿐이라 메모리만 남기고 바로 끝낸다
-    Save-MemSnap $(if ($Mode -eq 'Shutdown') { '끌 때' } else { '깰 때' })
+    try {
+        if ($Mode -eq 'Shutdown') {
+            if (Test-RecentShutdownSnapshot) {
+                # 절전전환.ps1이나 이벤트 작업이 이미 같은 전환의 끌 때 값을 남겼다.
+            } elseif ($BeforeSuspend) {
+                Save-MemSnap '끌 때'
+            } else {
+                $afterResume = Test-ShutdownTaskRanAfterResume
+                if ($afterResume -eq $true) {
+                    Save-MemSnap '끄기 전 값 없음(깨어난 뒤 실행)' -WithoutValues
+                } elseif ($null -eq $afterResume) {
+                    Save-MemSnap '끄기 전 값 없음(이벤트 확인 불가)' -WithoutValues
+                    Write-MemRecordFailure 'Shutdown 모드에서 종료·절전 이벤트가 없어 끄기 전 값은 확인할 수 없습니다.'
+                } else { Save-MemSnap '끌 때' }
+            }
+        } else { Save-MemSnap '깰 때' }
+    } catch {
+        Write-MemRecordFailure $_.Exception.Message
+        exit 1
+    }
     if ($Mode -eq 'Wake') {
         # 깰 때는 전체 점검 없이 지난 사용 시간 평균만 따로 적는다(가벼움)
         $a = Get-MemAverage
