@@ -65,13 +65,39 @@ function Show-Bits($b) {
     $u = if ([math]::Abs($mb) -ge 1024) { '{0:N2}GB' -f ($mb / 1024) } else { '{0:N0}MB' -f $mb }
     '{0:N0}비트 ({1})' -f [int64]$b, $u
 }
+# 메모리 전체 값을 Windows 함수(psapi GetPerformanceInfo)에서 바로 읽는다.
+# WMI의 Win32_PerfFormattedData_PerfOS_Memory는 오랜만에 부르면 성능 정보를 준비하는 데만 7초쯤 걸려,
+# 절전 직전 6초 제한에 걸렸다(2026-12-30 WMI-Activity 기록으로 확인). C# 컴파일(Add-Type)도 하지 않는다.
+function Get-MemTotals {
+    $name = New-Object Reflection.AssemblyName 'PCStateNative'
+    $module = [AppDomain]::CurrentDomain.DefineDynamicAssembly($name, [Reflection.Emit.AssemblyBuilderAccess]::Run).DefineDynamicModule('PCStateNative')
+    $type = $module.DefineType('PCStateNative.Mem', 'Public,Class')
+    $method = $type.DefinePInvokeMethod('GetPerformanceInfo', 'psapi.dll', 'Public,Static,PinvokeImpl', 'Standard',
+        [bool], [Type[]]@([IntPtr], [uint32]), 'Winapi', 'Auto')
+    $method.SetImplementationFlags('PreserveSig')
+    $api = $type.CreateType()
+    # PERFORMANCE_INFORMATION: 크기(DWORD, 포인터 크기로 맞춤) + SIZE_T 10개 + DWORD 3개
+    $word = [IntPtr]::Size
+    $size = if ($word -eq 8) { 104 } else { 56 }
+    $buffer = [Runtime.InteropServices.Marshal]::AllocHGlobal($size)
+    try {
+        if (-not $api::GetPerformanceInfo($buffer, [uint32]$size)) { throw 'GetPerformanceInfo 실패' }
+        $read = { param($i) [Runtime.InteropServices.Marshal]::ReadIntPtr($buffer, $word * $i).ToInt64() }
+        $page = & $read 10
+        if ($page -le 0) { throw 'GetPerformanceInfo가 쪽 크기를 주지 않음' }
+        [pscustomobject]@{ TotalBytes = (& $read 4) * $page; AvailableBytes = (& $read 5) * $page; CommittedBytes = (& $read 1) * $page; CommitLimit = (& $read 2) * $page }
+    } finally { [Runtime.InteropServices.Marshal]::FreeHGlobal($buffer) }
+}
 function Save-MemSnap([string]$kind, [switch]$WithoutValues) {
-    $os = $null; $pm = $null; $byName = @()
+    $pm = $null; $byName = @()
     if (-not $WithoutValues) {
         $queryErrors = if ($Mode -in 'Shutdown', 'Wake') { 'Stop' } else { 'SilentlyContinue' }
-        $os = Get-CimInstance Win32_OperatingSystem -ErrorAction $queryErrors
-        $pm = Get-CimInstance Win32_PerfFormattedData_PerfOS_Memory -ErrorAction $queryErrors
-        if ((-not $os -or -not $pm) -and $Mode -in 'Shutdown', 'Wake') { throw 'Windows 메모리 값을 읽지 못했습니다.' }
+        try { $pm = Get-MemTotals } catch {
+            # 값을 지어내지 않는다: 끌 때·깰 때는 실패로 남기고, 다른 때는 전처럼 이어 간다
+            if ($Mode -in 'Shutdown', 'Wake') { throw "Windows 메모리 값을 읽지 못했습니다: $($_.Exception.Message)" }
+            Write-MemRecordFailure "$kind 메모리 값을 읽지 못해 빈칸으로 남김: $($_.Exception.Message)"
+            $WithoutValues = $true
+        }
         $procs = @(Get-Process -ErrorAction $queryErrors | Where-Object { $_.Id -ne 0 -and $_.Id -ne $PID })
         $byName = @($procs | Group-Object ProcessName | ForEach-Object { [pscustomobject]@{ n = $_.Name; b = [int64](($_.Group | Measure-Object PrivateMemorySize64 -Sum).Sum) * 8 } } | Sort-Object b -Descending)
     }
@@ -89,7 +115,7 @@ function Save-MemSnap([string]$kind, [switch]$WithoutValues) {
     $session = if ($kind -in '켤 때', '깰 때' -or -not $last) { $now } else { $last.Session }
     $row = [pscustomobject]@{
         Time = $now; Kind = $kind; Session = $session
-        TotalBits = if ($WithoutValues) { '' } else { [int64]$os.TotalVisibleMemorySize * 1024 * 8 }
+        TotalBits = if ($WithoutValues) { '' } else { [int64]$pm.TotalBytes * 8 }
         AvailableBits = if ($WithoutValues) { '' } else { [int64]$pm.AvailableBytes * 8 }
         CommittedBits = if ($WithoutValues) { '' } else { [int64]$pm.CommittedBytes * 8 }
         CommitLimitBits = if ($WithoutValues) { '' } else { [int64]$pm.CommitLimit * 8 }
