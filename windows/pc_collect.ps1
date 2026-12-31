@@ -88,6 +88,18 @@ function Get-MemTotals {
         [pscustomobject]@{ TotalBytes = (& $read 4) * $page; AvailableBytes = (& $read 5) * $page; CommittedBytes = (& $read 1) * $page; CommitLimit = (& $read 2) * $page }
     } finally { [Runtime.InteropServices.Marshal]::FreeHGlobal($buffer) }
 }
+# 깨어날 때 '끌 때' 작업과 '깰 때' 작업이 동시에 끝나며 같은 파일을 쓰다 한쪽 기록이 사라졌다(2026-12-31).
+# 잠금 파일로 한 번에 하나씩 쓴다. 두 번 기다려도 절전 직전 제한(6초) 안에 끝나게 각각 1.5초까지만 다시 시도한다. 이름 있는 뮤텍스는 시스템 권한이 만들면 일반 사용자가 열지 못해 쓰지 않는다.
+function Invoke-WithRetry([scriptblock]$body, [int]$TimeoutMs = 1500) {
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    while ($true) {
+        try { return (& $body) } catch {
+            $e = $_.Exception; while ($e.InnerException) { $e = $e.InnerException }
+            if ($e -isnot [IO.IOException] -or $clock.ElapsedMilliseconds -ge $TimeoutMs) { throw }
+            Start-Sleep -Milliseconds 50
+        }
+    }
+}
 function Save-MemSnap([string]$kind, [switch]$WithoutValues) {
     $pm = $null; $byName = @()
     if (-not $WithoutValues) {
@@ -110,6 +122,8 @@ function Save-MemSnap([string]$kind, [switch]$WithoutValues) {
     }
     # 사용 시간(세션) = 켜거나 절전에서 깬 때부터 끌 때(종료·다시 시작·절전)까지.
     # 켤 때·깰 때는 새 세션을 시작하고, 끌 때·직접 실행은 지금 세션에 붙는다.
+    $lock = Invoke-WithRetry { [IO.File]::Open("$memLog.lock", 'OpenOrCreate', 'ReadWrite', 'None') }
+    try {
     $now = (Get-Date).ToString('s')
     $last = if (Test-Path $memLog) { @(Import-Csv $memLog -Encoding UTF8) | Select-Object -Last 1 } else { $null }
     $session = if ($kind -in '켤 때', '깰 때' -or -not $last) { $now } else { $last.Session }
@@ -122,9 +136,11 @@ function Save-MemSnap([string]$kind, [switch]$WithoutValues) {
         ProgramsBits = if ($WithoutValues) { '' } else { [int64](($byName | Measure-Object b -Sum).Sum) }
         Top10 = if ($WithoutValues) { '' } else { (($byName | Select-Object -First 10 | ForEach-Object { "$($_.n)=$($_.b)" }) -join ';') }
     }
-    $row | ConvertTo-Csv -NoTypeInformation | Select-Object -Skip $(if (Test-Path $memLog) { 1 } else { 0 }) | ForEach-Object { Hide $_ } | Out-File -Append -Encoding utf8 -ErrorAction Stop $memLog
+    $text = @($row | ConvertTo-Csv -NoTypeInformation | Select-Object -Skip $(if (Test-Path $memLog) { 1 } else { 0 }) | ForEach-Object { Hide $_ })
+    Invoke-WithRetry { $text | Out-File -Append -Encoding utf8 -ErrorAction Stop $memLog }
     # 너무 길어지지 않게 최근 3000줄만
     $all = @(Get-Content $memLog -Encoding UTF8); if ($all.Count -gt 3001) { @($all[0]) + @($all | Select-Object -Last 3000) | Out-File -Encoding utf8 $memLog }
+    } finally { $lock.Dispose() }
 }
 
 function Test-RecentShutdownSnapshot {
@@ -176,11 +192,14 @@ function Get-MemAverage {
     $prev = @($rows | Where-Object { $_.Session -lt $cur } | Group-Object Session | Sort-Object Name | Select-Object -Last 1)
     if (-not $prev) { return $null }
     $g = @($prev[0].Group)
-    $avg = { param($col) [int64](($g | ForEach-Object { [double]$_.$col } | Measure-Object -Average).Average) }
+    # '끄기 전 값 없음' 줄은 빈칸이라 0으로 섞이면 평균이 낮아진다 - 잰 줄만 쓴다
+    $measured = @($g | Where-Object { $_.TotalBits })
+    if (-not $measured) { return $null }
+    $avg = { param($col) [int64](($measured | ForEach-Object { [double]$_.$col } | Measure-Object -Average).Average) }
     $kinds = ($g | Group-Object Kind | ForEach-Object { "$($_.Name) $($_.Count)번" }) -join ', '
-    $m = [ordered]@{ session = $prev[0].Name; until = $g[-1].Time; samples = $g.Count; kinds = $kinds; totalBits = & $avg 'TotalBits'; availableBits = & $avg 'AvailableBits'; committedBits = & $avg 'CommittedBits'; programsBits = & $avg 'ProgramsBits' }
+    $m = [ordered]@{ session = $prev[0].Name; until = $g[-1].Time; samples = $measured.Count; kinds = $kinds; totalBits = & $avg 'TotalBits'; availableBits = & $avg 'AvailableBits'; committedBits = & $avg 'CommittedBits'; programsBits = & $avg 'ProgramsBits' }
     $text = @(
-        "== 지난 사용 시간의 메모리 평균 ($($m.session.Replace('T',' ')) ~ $($m.until.Replace('T',' ')), $($g.Count)번 잰 값: $kinds)"
+        "== 지난 사용 시간의 메모리 평균 ($($m.session.Replace('T',' ')) ~ $($m.until.Replace('T',' ')), $($measured.Count)번 잰 값: $kinds)"
         "  전체: $(Show-Bits $m.totalBits)"
         "  쓸 수 있던 메모리(OS 기준): $(Show-Bits $m.availableBits)"
         "  프로그램들이 쓰던 개인 메모리 합: $(Show-Bits $m.programsBits)"
